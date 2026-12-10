@@ -27,7 +27,6 @@ func TestPostgresIntegrationCohortRealFillNettingSellAndSettlement(t *testing.T)
 	f.buy("NET", "NO", "2", "0.5", "0.02")
 	f.buy("ZERO", "YES", "2", "0.4", "0.04")
 	f.buy("WIN", "NO", "3", "0.5", "0.06")
-	to := f.clock.Add(time.Microsecond)
 	f.sell("SAME", "YES", "lot:"+inside.Fill.Key, "4", "0.6", "0.08")
 	f.sell("SAME", "YES", "lot:"+outside.Fill.Key, "2", "0.6", "0.04")
 	store, err := NewKalshiSettlementStore(f.database, []string{f.account})
@@ -35,10 +34,12 @@ func TestPostgresIntegrationCohortRealFillNettingSellAndSettlement(t *testing.T)
 		t.Fatal(err)
 	}
 	for _, r := range []domain.KalshiSettlement{kalshiRecord("ZERO", "no", "2", "0", "0", "0"), kalshiRecord("WIN", "no", "0", "3", "3", "0")} {
+		r.SettledAt = f.clock
 		if _, err = store.ApplyKalshiSettlement(context.Background(), f.account, r, f.clock); err != nil {
 			t.Fatal(err)
 		}
 	}
+	to := f.tick() // The requested snapshot includes the sales and settlements above.
 	reader := cohortReader(f)
 	filter := consolev2.CohortFilter{ExecutionAccountID: f.account, OpeningFrom: &from, OpeningTo: &to}
 	facts, err := reader.CohortMetricFacts(context.Background(), filter)
@@ -76,7 +77,7 @@ func TestPostgresIntegrationCohortRealFillNettingSellAndSettlement(t *testing.T)
 	if !found {
 		t.Fatal("missing selected SAME")
 	}
-	// Latest valuation remains independent of the opening interval.
+	// The range ends at the observation time, so the remaining holdings use live quotes.
 	quotes := cohortQuotes(func(_ context.Context, ts []core.Target) map[string]core.Quote {
 		q := map[string]core.Quote{}
 		for _, target := range ts {

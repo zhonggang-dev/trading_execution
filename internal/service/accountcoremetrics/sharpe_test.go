@@ -79,6 +79,7 @@ func sharpData(lots []consolev2.CohortReplayLot, values map[string]map[time.Time
 		for at, v := range values[lot.Asset.TokenID] {
 			s.Points = append(s.Points, accountpricehistory.Point{At: at, Price: v, ResolutionSeconds: 3600, Source: "official"})
 		}
+		accountpricehistory.SortSeries(&s)
 		d.Series[asset.Key()] = s
 	}
 	return d

@@ -388,12 +388,14 @@ and `outcome_name`), nullable `market_question`, exact `remaining_shares` and
 Confirmed official settlement prices take precedence, including valid zero.
 Otherwise Polymarket uses official `current_price` first, then a valid two-sided
 CLOB midpoint. External quantities and average costs never replace local lots;
-the price-specific Data API reader retains zero external quantities. Kalshi
-uses the matching YES/NO midpoint with positive two-sided liquidity. NO bid/ask
-liquidity derives from YES ask/bid liquidity. This is a reference valuation,
-not a promise to match the website. Only `finalized`, a consistent binary result
-and settlement value, and a valid settlement time establish Kalshi finality;
-closed/determined/disputed/amended are not final settlement. PM redeemable 0/1
+the price-specific Data API reader retains zero external quantities. For live Kalshi
+markets, a valid last trade takes precedence over the midpoint. The midpoint
+requires positive two-sided liquidity, with NO bid/ask liquidity derived from
+YES ask/bid liquidity. A finalized Kalshi binary market with an effective
+settlement timestamp uses its
+official YES dollar payout. A `yes` result requires 1, a `no` result requires
+0, and a `scalar` result accepts an explicit decimal amount from 0 to 1.
+A NO holding receives the exact complement. PM redeemable 0/1
 prices carry official-settlement provenance; a missing source timestamp remains
 null rather than being fabricated.
 
@@ -440,7 +442,7 @@ prices from other reads. No ledger settlement or redemption is performed.
 
 `GET /api/v1/console/v2/account-cohort-metrics` 为新的只读统计，不改变旧 `account-core-metrics` 或资金账本的含费记录。
 
-参数：可选 `execution_account_id`；或 `account_scope=active|all`（不能与具体账户并用）；可选成对 `opening_from` / `opening_to` RFC3339，按 `[from,to)` 筛选开仓批次，省略为全历史开仓。`active` 仅包含配置 `ACTIVE` / `SELL_ONLY`；具体暂停账户仍可单独查询。所有后续平仓、赎回、Kalshi 净对冲及结算追踪至 `observed_at`，估值用最新价格，不按区间终点截断。
+参数：可选 `execution_account_id`；或 `account_scope=active|all`（不能与具体账户并用）；可选成对 `opening_from` / `opening_to` RFC3339，按 `[from,to)` 筛选开仓批次，省略为全历史开仓。`active` 仅包含配置 `ACTIVE` / `SELL_ONLY`；具体暂停账户仍可单独查询。平仓、赎回、Kalshi 净对冲和结算均追踪至快照时刻 `as_of`。已结束区间使用 `opening_to` 时刻的历史估值，其余查询使用账本观测时刻的估值。
 
 响应仍为 `data.observed_at/items[]`，另含 nullable `opening_from/opening_to`。每账户保留当前资产/定价明细、成本及收益字段；新增：
 
@@ -453,6 +455,8 @@ prices from other reads. No ledger settlement or redemption is performed.
 新统计全部本金及收益排除手续费：开仓本金取真实 fill.gross_notional（接管取登记原始成本）；本金按所选 lot 份额分配至剩余/关闭部分，已实现为真实分配回款加回实际卖出费减对应本金。净对冲保留已入账各腿回款归属。浮动为最新估值减剩余本金，总盈亏为已实现加浮动。最高持仓本金按所选批次生命周期重放，同刻开仓先于关闭；没有空闲余额或未成交挂单。
 
 注册、源身份、原始份额与开仓 fill、剩余份额与全部真实 allocation 守恒、全部账本字段在一个 READ ONLY REPEATABLE READ 快照核对；事务释放后复用独立官方取价服务。保留 5 秒请求预算、100000 lot / 200000 disposition / 2000 当前资产 / 8 MiB 响应上限，超限失败不截成员。未知/重复/单侧日期/反向或空区间/账户范围冲突为 400；数据库、身份/守恒失败为安全 503；缺价保留本金与已实现事实，估值/浮动/总盈亏/两个收益率为 null。
+
+多账户查询复用同一次账本快照和统一的估值时刻。每个账户单独读取所选持仓的历史行情，最多并发读取两个账户。单次读取限时 2 秒，多账户行情读取阶段限时 3.5 秒。已完成的账户独立计算回撤和夏普，保留各自的覆盖时间和缺口原因。
 
 ### 年化夏普（sharp_annual）
 

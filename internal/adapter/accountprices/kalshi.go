@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/UniPat-AI/trading_execution/internal/domain"
 	h "github.com/UniPat-AI/trading_execution/internal/service/accountpricehistory"
 )
 
@@ -127,27 +128,26 @@ func (s *Source) kalshi(ctx context.Context, w h.Window, series *h.Series) error
 		archived = true
 	}
 	if text(market["status"]) == "finalized" && hasSettlement {
-		yes := ""
-		switch strings.ToLower(text(market["result"])) {
-		case "yes":
-			yes = "1"
-		case "no":
-			yes = "0"
-		}
-		if yes != "" {
+		result := strings.ToLower(text(market["result"]))
+		if result == "yes" || result == "no" || result == "scalar" {
 			value := text(market["settlement_value_dollars"])
-			if value != "" && value != "null" {
-				n, ok := new(big.Rat).SetString(value)
-				want, _ := new(big.Rat).SetString(yes)
-				if !ok || n.Cmp(want) != 0 {
-					return fmt.Errorf("Kalshi settlement result mismatch")
+			// Older binary records may supply only the winning side.
+			if value == "" || value == "null" {
+				switch result {
+				case "yes":
+					value = "1"
+				case "no":
+					value = "0"
 				}
 			}
-			price := yes
-			if no {
-				price, _ = subtractOne(price)
+			if result == "scalar" && text(market["market_type"]) != "binary" {
+				return fmt.Errorf("unexpected Kalshi scalar market type")
 			}
-			series.Settlements = append(series.Settlements, h.Settlement{EffectiveAt: settlementAt, Price: price, Source: "OFFICIAL_SETTLEMENT", SourceReference: w.Asset.MarketID + ":" + settlementAt.Format(time.RFC3339Nano), FetchedAt: s.p.Now().UTC()})
+			price, ok := domain.KalshiMarketPayout(result, value, !no)
+			if !ok {
+				return fmt.Errorf("Kalshi settlement result mismatch")
+			}
+			series.Settlements = append(series.Settlements, h.Settlement{EffectiveAt: settlementAt, Price: price, Source: "OFFICIAL_SETTLEMENT", SourceReference: w.Asset.MarketID + ":" + settlementAt.Format(time.RFC3339Nano), FetchedAt: s.p.Now().UTC(), KalshiScalar: result == "scalar"})
 		}
 	}
 	q := url.Values{"start_ts": {strconv.FormatInt(w.From.Truncate(time.Hour).Add(-time.Hour).Unix(), 10)}, "end_ts": {strconv.FormatInt(w.To.Unix(), 10)}, "period_interval": {"60"}, "include_latest_before_start": {"true"}}

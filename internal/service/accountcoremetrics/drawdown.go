@@ -115,13 +115,11 @@ func prepareDrawdown(ctx context.Context, lots []consolev2.CohortReplayLot, acco
 	return r, nil
 }
 
-func mergeDrawdownWindows(replays map[string]drawdownReplay) []accountpricehistory.Window {
+func mergeDrawdownWindows(windows []accountpricehistory.Window) []accountpricehistory.Window {
 	byAsset := map[string][]accountpricehistory.Window{}
-	for _, r := range replays {
-		for _, w := range r.windows {
-			key := w.Asset.Key()
-			byAsset[key] = append(byAsset[key], w)
-		}
+	for _, w := range windows {
+		key := w.Asset.Key()
+		byAsset[key] = append(byAsset[key], w)
 	}
 	keys := make([]string, 0, len(byAsset))
 	for key := range byAsset {

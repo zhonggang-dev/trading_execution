@@ -11,6 +11,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/UniPat-AI/trading_execution/internal/domain"
 )
 
 const FidelitySeconds = 3600
@@ -56,6 +58,8 @@ type Point struct {
 	ValidUntil        *time.Time `json:"valid_until"`
 }
 type Settlement struct {
+	// KalshiScalar identifies an explicit fractional payout from a finalized binary market.
+	KalshiScalar    bool      `json:"kalshi_scalar,omitempty"`
 	EffectiveAt     time.Time `json:"effective_at"`
 	Price           string    `json:"price"`
 	Source          string    `json:"source"`
@@ -160,7 +164,7 @@ func SortSeries(s *Series) {
 }
 
 // MergeSettlements keeps one deterministic reference per effective time and
-// rejects contradictory final payouts. Only already verified official binary
+// rejects contradictory final payouts. Only already verified official
 // facts belong here; their original observation timestamps remain unchanged.
 func MergeSettlements(existing, additional []Settlement, asOf time.Time) ([]Settlement, error) {
 	byTime := map[int64]Settlement{}
@@ -175,7 +179,14 @@ func MergeSettlements(existing, additional []Settlement, asOf time.Time) ([]Sett
 			if n.Cmp(big.NewRat(1, 1)) == 0 {
 				canonical = "1"
 			} else if n.Sign() != 0 {
-				return nil, fmt.Errorf("non-binary trusted historical settlement")
+				if !v.KalshiScalar {
+					return nil, fmt.Errorf("non-binary trusted historical settlement")
+				}
+				var ok bool
+				canonical, ok = domain.KalshiMarketPayout("scalar", v.Price, true)
+				if !ok {
+					return nil, fmt.Errorf("invalid Kalshi scalar settlement")
+				}
 			}
 			if payout != "" && payout != canonical {
 				return nil, fmt.Errorf("conflicting historical settlement evidence")

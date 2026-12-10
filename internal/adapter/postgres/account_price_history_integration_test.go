@@ -322,3 +322,33 @@ func TestPostgresIntegrationHistoryEffectiveInputBudgetAtRealScale(t *testing.T)
 	}
 	t.Log("112871 effective inputs", time.Since(started))
 }
+
+func TestPostgresIntegrationKalshiScalarHistoryRoundTrip(t *testing.T) {
+	store := NewAccountPriceHistoryStore(historyStoreDatabase(t))
+	ctx := context.Background()
+	at := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	index, name := 1, "No"
+	a := h.Asset{MarketSource: "KALSHI", MarketID: "T", ConditionID: "kalshi:T", TokenID: "kalshi:T:NO", OutcomeIndex: &index, OutcomeName: &name}
+	win := h.Window{Asset: a, From: at, To: at}
+	terminal := h.Settlement{EffectiveAt: at, FetchedAt: at, Price: "0.9900", Source: "OFFICIAL_SETTLEMENT", SourceReference: "T:" + at.Format(time.RFC3339), KalshiScalar: true}
+	result := h.Result{Window: win, Series: h.Series{Settlements: []h.Settlement{terminal}}}
+	if err := store.Save(ctx, result); err != nil {
+		t.Fatal(err)
+	}
+	data, err := store.Load(ctx, []h.Window{win})
+	if err != nil {
+		t.Fatal(err)
+	}
+	series := data.Series[a.Key()]
+	if _, ok := h.PriceAt(series, at.Add(-time.Nanosecond)); ok {
+		t.Fatal("scalar settlement used before effective time")
+	}
+	price, ok := h.PriceAt(series, at.Add(time.Hour))
+	if !ok || price.Price != "0.99" || price.Source != "OFFICIAL_SETTLEMENT" {
+		t.Fatal(price, ok)
+	}
+	result.Window.Asset = historyTestAsset()
+	if err := store.Save(ctx, result); err == nil {
+		t.Fatal("Kalshi scalar evidence accepted for a Polymarket asset")
+	}
+}
