@@ -76,7 +76,7 @@ func (s *AccountPriceHistoryStore) Save(ctx context.Context, r history.Result) e
 		}
 	}
 	for _, p := range r.Series.Settlements {
-		if !history.ValidPrice(p.Price) || p.SourceReference == "" || p.EffectiveAt.IsZero() {
+		if !history.ValidPrice(p.Price) || p.SourceReference == "" || p.EffectiveAt.IsZero() || (p.KalshiScalar && r.Window.Asset.MarketSource != "KALSHI") {
 			return fmt.Errorf("invalid settlement evidence")
 		}
 	}

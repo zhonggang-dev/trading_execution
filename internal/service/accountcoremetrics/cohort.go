@@ -3,6 +3,7 @@ package accountcoremetrics
 import (
 	"context"
 	"encoding/json"
+	"sort"
 	"time"
 
 	"github.com/UniPat-AI/trading_execution/internal/service/accountpricehistory"
@@ -69,43 +70,24 @@ func (s *Service) QueryCohort(ctx context.Context, filter consolev2.CohortFilter
 			replays[account] = r
 		}
 	}
-	type historyResult struct {
-		data accountpricehistory.Dataset
-		err  error
+	// Leave time within the HTTP deadline for replay and serialization even if
+	// several account reads stall. Each individual read retains its 2s limit.
+	historyBudget := 2 * time.Second
+	if len(replays) > 1 {
+		historyBudget = 3500 * time.Millisecond
 	}
-	history := make(chan historyResult, 1)
-	historyCtx, historyCancel := context.WithTimeout(ctx, 2*time.Second)
-	defer historyCancel()
-	windows := mergeDrawdownWindows(replays)
-	if s.history != nil && len(windows) > 0 {
-		go func() {
-			data, err := s.history.Load(historyCtx, windows)
-			history <- historyResult{data: data, err: err}
-		}()
-	} else {
-		history <- historyResult{}
-	}
+	historyCtx, cancelHistory := context.WithTimeout(ctx, historyBudget)
+	defer cancelHistory()
+	histories := s.startCohortHistory(historyCtx, replays)
 	var priced Response
-	var loaded historyResult
-	wait := func() {
-		select {
-		case loaded = <-history:
-		case <-historyCtx.Done():
-			loaded.err = historyCtx.Err()
-		}
-	}
 	if historical {
-		// A past snapshot is valued only from durable history at that instant.
-		wait()
-		available := s.history != nil && loaded.err == nil
+		// A past snapshot is valued only from this account's history at asOf.
 		priced, err = s.assemble(facts.CoreMetricFacts, func(a consolev2.CoreAssetFact, _ string) Quote {
-			return historicalQuote(a, loaded.data, available, asOf)
+			loaded := histories[a.ExecutionAccountID].wait(historyCtx)
+			return historicalQuote(a, loaded.data, s.history != nil && loaded.err == nil, asOf)
 		})
 	} else {
 		priced, err = s.queryFacts(ctx, facts.CoreMetricFacts)
-		if err == nil {
-			wait()
-		}
 	}
 	if err != nil {
 		return CohortResponse{}, err
@@ -137,6 +119,8 @@ func (s *Service) QueryCohort(ctx context.Context, filter consolev2.CohortFilter
 			}
 		}
 		item := CohortMetrics{Metrics: m, OpenedAssetCount: c.OpenedAssetCount, HoldingAssetCount: c.HoldingAssetCount, ClosedAssetCount: c.ClosedAssetCount, BuyFees: c.BuyFees, SellFees: c.SellFees, MaxDrawdown: c.MaxDrawdown, DrawdownState: c.DrawdownState}
+		loaded := histories[m.ExecutionAccountID].wait(historyCtx)
+		delete(histories, m.ExecutionAccountID)
 		s.finishDrawdown(ctx, &item, replays[m.ExecutionAccountID], loaded.data, loaded.err, asOf)
 		s.finishSharpe(ctx, &item, replays[m.ExecutionAccountID], loaded.data, loaded.err, asOf)
 		s.retainCompleteMetrics(&item, filter, asOf)
@@ -166,6 +150,77 @@ func (s *Service) QueryCohort(ctx context.Context, filter consolev2.CohortFilter
 		return CohortResponse{}, consolev2.ErrUnavailable
 	}
 	return result, nil
+}
+
+type cohortHistoryResult struct {
+	data accountpricehistory.Dataset
+	err  error
+}
+
+type cohortHistoryRead struct {
+	done   chan struct{}
+	result cohortHistoryResult
+}
+
+func (r *cohortHistoryRead) wait(ctx context.Context) cohortHistoryResult {
+	if r == nil {
+		return cohortHistoryResult{}
+	}
+	select {
+	case <-r.done:
+		return r.result
+	case <-ctx.Done():
+		// Quotes may have taken longer than history. Keep a read that already
+		// finished even when the shared deadline has also expired.
+		select {
+		case <-r.done:
+			return r.result
+		default:
+			return cohortHistoryResult{err: ctx.Err()}
+		}
+	}
+}
+
+// Each account gets the same history windows, cache version and read budget
+// as a single-account query. Quotes still run concurrently for the whole snapshot.
+func (s *Service) startCohortHistory(ctx context.Context, replays map[string]drawdownReplay) map[string]*cohortHistoryRead {
+	type job struct {
+		windows []accountpricehistory.Window
+		read    *cohortHistoryRead
+	}
+	var jobs []job
+	pending := make(map[string]*cohortHistoryRead, len(replays))
+	for account, replay := range replays {
+		windows := mergeDrawdownWindows(replay.windows)
+		if len(windows) == 0 {
+			continue
+		}
+		read := &cohortHistoryRead{done: make(chan struct{})}
+		jobs = append(jobs, job{windows: windows, read: read})
+		pending[account] = read
+	}
+	// Start larger histories first so they can overlap reads for small accounts.
+	sort.Slice(jobs, func(i, j int) bool { return len(jobs[i].windows) > len(jobs[j].windows) })
+	queue := make(chan job, len(jobs))
+	for _, j := range jobs {
+		queue <- j
+	}
+	close(queue)
+	for range min(2, len(jobs)) {
+		go func() {
+			for j := range queue {
+				if ctx.Err() != nil {
+					return
+				}
+				readCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+				data, err := s.history.Load(readCtx, j.windows)
+				cancel()
+				j.read.result = cohortHistoryResult{data: data, err: err}
+				close(j.read.done)
+			}
+		}()
+	}
+	return pending
 }
 
 // historicalQuote values one asset at a past snapshot from durable hourly

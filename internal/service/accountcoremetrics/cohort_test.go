@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/UniPat-AI/trading_execution/internal/service/accountpricehistory"
 	"github.com/UniPat-AI/trading_execution/internal/service/consolev2"
 )
 
@@ -133,5 +134,82 @@ func TestCohortPastSnapshotValuesFromHistoryAtRangeEnd(t *testing.T) {
 	unsynced, err := s.QueryCohort(context.Background(), consolev2.CohortFilter{})
 	if err != nil || unsynced.Items[0].ValuationAssets[0].Reason == nil || *unsynced.Items[0].ValuationAssets[0].Reason != "history_not_synced" {
 		t.Fatal(unsynced, err)
+	}
+}
+
+func TestAllAccountsHistoryKeepsEachAccountsReadAndValuesIndependent(t *testing.T) {
+	start, end := sharpeStart, sharpeStart.Add(72*time.Hour)
+	facts := consolev2.CohortMetricFacts{
+		CoreMetricFacts: consolev2.CoreMetricFacts{ObservedAt: end},
+		Cohorts:         map[string]consolev2.CohortAccountFact{}, Replay: map[string]consolev2.CohortReplayFact{},
+	}
+	dataByToken := map[string]accountpricehistory.Dataset{}
+	for _, name := range []string{"wallet-1", "wallet-2", "timeout"} {
+		lot := replayLot(name, name, "10", "5", "10", start)
+		lot.Asset.ExecutionAccountID = name
+		lot.Asset.RemainingShares, lot.Asset.RemainingCost = "10", "5"
+		facts.Replay[name] = consolev2.CohortReplayFact{Lots: []consolev2.CohortReplayLot{lot}}
+		facts.Cohorts[name] = consolev2.CohortAccountFact{OpenedAssetCount: 1, HoldingAssetCount: 1, BuyFees: "0", SellFees: "0"}
+		account := fixture(end).Accounts[0]
+		account.Metrics.ExecutionAccountID = name
+		account.Metrics.RealizedPnL = "0"
+		account.Assets = []consolev2.CoreAssetFact{lot.Asset}
+		facts.Accounts = append(facts.Accounts, account)
+		prices := map[time.Time]string{}
+		for i := 0; i <= 72; i++ {
+			prices[start.Add(time.Duration(i)*time.Hour)] = []string{"0.5", "0.55", "0.66", "0.594"}[i/24]
+		}
+		dataByToken[name] = sharpData([]consolev2.CohortReplayLot{lot}, map[string]map[time.Time]string{name: prices})
+	}
+	history := historyFunc(func(ctx context.Context, windows []accountpricehistory.Window) (accountpricehistory.Dataset, error) {
+		if len(windows) != 1 || windows[0].Asset.TokenID == "timeout" {
+			return accountpricehistory.Dataset{}, context.DeadlineExceeded
+		}
+		return dataByToken[windows[0].Asset.TokenID], nil
+	})
+	quotes := quotesFunc(func(ctx context.Context, ts []Target) map[string]Quote {
+		result := map[string]Quote{}
+		for _, target := range ts {
+			result[Key(target)] = Priced("0.594", "PM_CURRENT_PRICE", end, nil)
+		}
+		return result
+	})
+	for _, past := range []bool{false, true} {
+		if past {
+			facts.AsOf = end
+			facts.ObservedAt = end.Add(time.Hour)
+		}
+		svc := New(cohortReaderFixture{facts: facts}, quotes, history)
+		svc.now = func() time.Time { return end }
+		result, err := svc.QueryCohort(context.Background(), consolev2.CohortFilter{AccountScope: "all"})
+		if err != nil || len(result.Items) != 3 {
+			t.Fatal(result, err)
+		}
+		for _, item := range result.Items {
+			if item.ExecutionAccountID == "timeout" {
+				if item.MaxDrawdown != nil || item.SharpAnnual != nil || *item.SharpAnnualCoverage.Reason != "budget_exceeded" {
+					t.Fatal(item)
+				}
+				continue
+			}
+			if item.MaxDrawdown == nil || item.DrawdownCoverage.LastComplete || item.SharpAnnualCoverage.LastComplete {
+				t.Fatal(item)
+			}
+			drawdownAmount(t, *item.MaxDrawdown, "0.66")
+			sharpNumber(t, item.SharpAnnual, 8.33809387832792)
+		}
+	}
+}
+
+func TestCompletedAccountHistorySurvivesExpiredReadBudget(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	read := &cohortHistoryRead{done: make(chan struct{}), result: cohortHistoryResult{data: accountpricehistory.Dataset{Version: "complete"}}}
+	if got := read.wait(ctx); !errors.Is(got.err, context.Canceled) {
+		t.Fatal("pending history did not stop at deadline", got.err)
+	}
+	close(read.done)
+	if got := read.wait(ctx); got.err != nil || got.data.Version != "complete" {
+		t.Fatal("completed history lost after quote wait", got)
 	}
 }

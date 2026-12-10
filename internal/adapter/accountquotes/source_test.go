@@ -497,3 +497,33 @@ func TestMidpointDoesNotRoundHighPrecisionOrTinyPositivePriceToZero(t *testing.T
 		}
 	}
 }
+
+func TestKalshiFinalizedScalarQuotesBothSides(t *testing.T) {
+	now := time.Now().UTC()
+	settled := now.Add(-time.Hour)
+	yes, no := kalshiTarget(0), kalshiTarget(1)
+	for _, tc := range []struct{ raw, yes, no string }{
+		{"0.0000", "0", "1"}, {"1.0000", "1", "0"}, {"0.5000", "0.5", "0.5"},
+		{"0.0100", "0.01", "0.99"}, {"0.0500", "0.05", "0.95"},
+		{"0.123456789012345", "0.123456789012345", "0.876543210987655"},
+		{"", "", ""}, {"1.0001", "", ""}, {"-0.01", "", ""}, {"1/2", "", ""}, {"0xff", "", ""},
+	} {
+		t.Run(tc.raw, func(t *testing.T) {
+			m := market()
+			m.Status, m.Result, m.SettlementAt, m.SettlementValue = "finalized", "scalar", &settled, ptr(tc.raw)
+			source := Source{Now: func() time.Time { return now }, Kalshi: marketsFunc(func(context.Context, []string) ([]KalshiMarket, error) { return []KalshiMarket{m}, nil })}
+			quotes := source.Quotes(context.Background(), []core.Target{yes, no})
+			for i, target := range []core.Target{yes, no} {
+				q := quotes[core.Key(target)]
+				want := []string{tc.yes, tc.no}[i]
+				if want == "" {
+					if q.Price != nil || q.Reason == nil || *q.Reason != "unconfirmed_settlement" {
+						t.Fatalf("unconfirmed: %+v", q)
+					}
+				} else if q.Price == nil || *q.Price != want || *q.Source != "OFFICIAL_SETTLEMENT" || !q.SourceAt.Equal(settled) {
+					t.Fatalf("quote %+v, want %s", q, want)
+				}
+			}
+		})
+	}
+}

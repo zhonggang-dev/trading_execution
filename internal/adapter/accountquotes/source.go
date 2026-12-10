@@ -521,25 +521,14 @@ func (s *Source) kalshi(ctx context.Context, targets []core.Target, emit func(ma
 					continue
 				}
 				if m.Status == "finalized" {
-					if (m.Result != "yes" && m.Result != "no") || m.SettlementValue == nil || m.SettlementAt == nil || m.SettlementAt.After(observed) {
+					if m.SettlementValue == nil || m.SettlementAt == nil || !m.SettlementAt.After(time.Unix(0, 0)) || m.SettlementAt.After(observed) {
 						result[k] = core.Unknown("unconfirmed_settlement")
 						continue
 					}
-					p, e := price(*m.SettlementValue)
-					want := "0"
-					if m.Result == "yes" {
-						want = "1"
-					}
-					if e != nil || p != want {
+					p, ok := domain.KalshiMarketPayout(m.Result, *m.SettlementValue, yes)
+					if !ok {
 						result[k] = core.Unknown("unconfirmed_settlement")
 						continue
-					}
-					if !yes {
-						if p == "0" {
-							p = "1"
-						} else {
-							p = "0"
-						}
 					}
 					result[k] = core.Priced(p, "OFFICIAL_SETTLEMENT", observed, m.SettlementAt)
 					continue

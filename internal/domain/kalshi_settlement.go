@@ -1,6 +1,45 @@
 package domain
 
-import "time"
+import (
+	"math/big"
+	"strings"
+	"time"
+)
+
+// KalshiMarketPayout returns the dollar value of one held contract from the
+// finalized market's YES settlement value. Scalar results can pay any fraction.
+func KalshiMarketPayout(result, yesDollars string, holdingYes bool) (string, bool) {
+	if len(yesDollars) > 256 || strings.Trim(yesDollars, "0123456789.") != "" {
+		return "", false
+	}
+	value := Decimal(yesDollars)
+	payout, err := value.rat()
+	if err != nil {
+		return "", false
+	}
+	one := big.NewRat(1, 1)
+	if payout.Sign() < 0 || payout.Cmp(one) > 0 {
+		return "", false
+	}
+	switch result {
+	case "yes":
+		if payout.Cmp(one) != 0 {
+			return "", false
+		}
+	case "no":
+		if payout.Sign() != 0 {
+			return "", false
+		}
+	case "scalar":
+		// The explicit settlement amount determines the payout.
+	default:
+		return "", false
+	}
+	if !holdingYes {
+		payout.Sub(one, payout)
+	}
+	return Decimal(payout.FloatString(value.Scale())).Canonical().String(), true
+}
 
 // KalshiSettlement is the exchange's authoritative record that a market
 // settled and what it paid the account. Counts and cost are the exchange's

@@ -435,3 +435,34 @@ func TestPMKnownSettlementCannotInventMissingPrehistory(t *testing.T) {
 		}
 	}
 }
+
+func TestKalshiScalarSettlementPricesHistoryFromItsOfficialTimestamp(t *testing.T) {
+	at := time.Unix(1793206800, 0).UTC()
+	s, close := fixtureSource(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/markets/T":
+			fmt.Fprintf(w, `{"market":{"ticker":"T","market_type":"binary","status":"finalized","result":"scalar","settlement_value_dollars":"0.0100","settlement_ts":%q}}`, at.Format(time.RFC3339Nano))
+		case "/historical/cutoff":
+			fmt.Fprint(w, `{"market_settled_ts":"2026-01-01T00:00:00Z","trades_created_ts":"2026-01-01T00:00:00Z"}`)
+		case "/markets/candlesticks":
+			fmt.Fprint(w, `{"markets":[{"market_ticker":"T","candlesticks":[]}]}`)
+		default:
+			t.Errorf("unexpected request %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	})
+	defer close()
+	a := kalshiNoAsset()
+	a.MarketID, a.ConditionID, a.TokenID = "T", "kalshi:T", "kalshi:T:NO"
+	result, err := s.Fetch(context.Background(), h.Window{Asset: a, From: at, To: at.Add(time.Hour)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := h.PriceAt(result.Series, at.Add(-time.Nanosecond)); ok {
+		t.Fatal("settlement used before its effective time")
+	}
+	p, ok := h.PriceAt(result.Series, at.Add(time.Hour))
+	if !ok || p.Price != "0.99" || p.Source != "OFFICIAL_SETTLEMENT" || !p.SourceAt.Equal(at) {
+		t.Fatal(p, ok)
+	}
+}
