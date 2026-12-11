@@ -148,6 +148,13 @@ func (fakeClassifierStore) ApplyChainCashRange(context.Context, domain.ChainCash
 }
 
 func TestRunCatchUpClassifiesPeerToPeerSettlementAsTrade(t *testing.T) {
+	for _, exchange := range []string{evmrpc.PolygonCTFExchangeV2Address, evmrpc.PolygonNegRiskCTFExchangeV2Address, evmrpc.PolygonExchangeV3Address} {
+		t.Run(exchange, func(t *testing.T) { checkPeerSettlement(t, exchange) })
+	}
+}
+
+func checkPeerSettlement(t *testing.T, exchange string) {
+	t.Helper()
 	// The offline catch-up uses the same classifier as the service: a BUY
 	// settled peer-to-peer (two makers and the fee collector) is TRADE, while
 	// a payment in a transaction without a wallet OrderFilled stays unattributed.
@@ -172,12 +179,12 @@ func TestRunCatchUpClassifiesPeerToPeerSettlementAsTrade(t *testing.T) {
 		},
 		Fills: []domain.ChainCashFill{{
 			TransactionHash: buyTx, LogIndex: 12, BlockNumber: 94690000, BlockHash: blockHash,
-			Exchange: evmrpc.PolygonCTFExchangeV2Address, Maker: makerA, Taker: testWallet6,
+			Exchange: exchange, Maker: makerA, Taker: testWallet6,
 		}},
 	}}
 	classifier, err := chaincash.New(chaincash.Params{
 		Logs: logs, Store: fakeClassifierStore{},
-		ExchangeAddresses: []string{evmrpc.PolygonCTFExchangeV2Address, evmrpc.PolygonNegRiskCTFExchangeV2Address},
+		ExchangeAddresses: evmrpc.PolygonExchangeAddresses(),
 		RewardSenders:     []string{testReward}, Confirmations: 64,
 	})
 	if err != nil {

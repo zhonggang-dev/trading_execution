@@ -26,7 +26,8 @@ const (
 	LiquidityRoleTaker LiquidityRole = "TAKER"
 
 	// FeeSourcePolygonV2OrderFilled means final money fields were verified
-	// against a finalized Polygon CLOB V2 OrderFilled event.
+	// against the Polygon CLOB V2 OrderFilled event ABI. Both CTFExchangeV2
+	// and ExchangeV3 use it. SettlementEvidence.ExchangeAddress identifies the venue.
 	FeeSourcePolygonV2OrderFilled = "POLYGON_V2_ORDER_FILLED"
 )
 

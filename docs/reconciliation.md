@@ -237,7 +237,7 @@ impact_scoped_tokens` 给出影响范围；`/health/ready` 只在账户级问题
 对账与运维视图（`liveoperations`）使用同一规则（`domain.BaselineSharesTolerance`）。
 
 Data API 不返回的基线零头：未托管基线（含增补）的 token 不在外部快照里，且“基线剩余 + 托管份额”为正且不超过 0.1 份时，
-对账改读该 token 的 ERC-1155 链上余额（`KnownPositionBalances`）。链上与预期精确相等即视为核验通过（`verified_position:<token>`，
+对账在同一确认区块读取该 token 在 Conditional Tokens 与 PositionManager 的 ERC-1155 余额（`KnownPositionBalances`）。任一读取失败或两边同时持有时，按来源不可用处理。链上与预期精确相等即视为核验通过（`verified_position:<token>`，
 摘要计数 `baseline_dust_verified_onchain`），不再按外部为 0 报漂移；不等则记 `EXTERNAL_POSITION_BASELINE_DRIFT`，外部值为链上值、
 来源 `EVM_ERC1155_ETH_CALL`；读取失败记 token 级 `SOURCE_UNAVAILABLE + RETRY_LATER`。超过 0.1 份的缺失仍按外部为 0 报漂移，
 因为大额缺失更可能是数据源故障。有托管行时身份须与基线一致才走此路径；token 有未决订单时不读链上。基线本身从不修改。

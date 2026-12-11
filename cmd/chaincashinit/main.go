@@ -129,7 +129,7 @@ func mainWithArgs(args []string, stdout io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("CHAIN_CASH_DEPOSIT_SOURCES: %w", err)
 	}
-	exchanges := []string{evmrpc.PolygonCTFExchangeV2Address, evmrpc.PolygonNegRiskCTFExchangeV2Address}
+	exchanges := evmrpc.PolygonExchangeAddresses()
 	reader, err := evmrpc.NewERC20TransferLogReader(evmrpc.ERC20TransferLogParams{
 		RPCURL: os.Getenv("POLYGON_RPC_URL"), TokenAddress: polymarket.PUSDAddress, ExchangeAddresses: exchanges, Decimals: 6,
 	})

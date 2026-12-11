@@ -23,7 +23,11 @@ func TestExternalSellRequiresExactActualCollateral(t *testing.T) {
 	}
 }
 func TestKnownTokenBalancePreservesDust(t *testing.T) {
-	r, _ := readerForSequence(t, 1, rpcResult("eth_call", quotedResult(fmt.Sprintf("0x%064x", 6664))))
+	r, _ := readerForSequence(t, 1,
+		rpcResult("eth_blockNumber", quotedResult("0x200")),
+		rpcResult("eth_call", quotedResult(fmt.Sprintf("0x%064x", 6664))),
+		rpcResult("eth_call", quotedResult(fmt.Sprintf("0x%064x", 0))),
+	)
 	balance, err := r.GetKnownPositionBalance(context.Background(), testMaker, "123")
 	if err != nil || balance.String() != "0.006664" {
 		t.Fatalf("balance %s %v", balance, err)
@@ -31,5 +35,17 @@ func TestKnownTokenBalancePreservesDust(t *testing.T) {
 	r, _ = readerForRawSequence(t, 1, rpcResult("eth_call", quotedResult("0x"+strings.Repeat("0", 63))))
 	if _, err = r.ReadTokenBalance(context.Background(), testTaker, testMaker, "123", "latest"); err == nil {
 		t.Fatal("accepted malformed ABI result")
+	}
+}
+
+func TestLegacySellRepairRejectsPositionManagerReceipt(t *testing.T) {
+	receipt := validReceipt(PolygonExchangeV3Address, OrderSideSell, testTokenID, "3000000", "1800000", "10000")
+	reader, _ := readerForSequence(t, 1,
+		rpcResult("eth_getTransactionReceipt", receipt), rpcResult("eth_blockNumber", quotedResult("0x100")),
+		rpcResult("eth_getTransactionReceipt", receipt), rpcResult("eth_blockNumber", quotedResult("0x100")),
+	)
+	_, err := reader.ReadExternalSell(context.Background(), validEvidenceRequest(OrderSideSell), testTaker)
+	if err == nil || !strings.Contains(err.Error(), "requires a CTF exchange") {
+		t.Fatalf("historical CTF repair received wrong outcome: %v", err)
 	}
 }

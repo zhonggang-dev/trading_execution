@@ -89,8 +89,9 @@ func (fake *fakeScanRPC) handler(t *testing.T) http.HandlerFunc {
 				t.Errorf("decode filter: %v", err)
 				return
 			}
-			if len(filter.Address) != 2 || filter.Address[0] != PolygonCTFExchangeV2Address || filter.Address[1] != PolygonNegRiskCTFExchangeV2Address {
-				t.Errorf("OrderFilled scan must target both V2 exchanges: %#v", filter.Address)
+			if len(filter.Address) != 3 || filter.Address[0] != PolygonCTFExchangeV2Address ||
+				filter.Address[1] != PolygonNegRiskCTFExchangeV2Address || filter.Address[2] != PolygonExchangeV3Address {
+				t.Errorf("OrderFilled scan must target all exchanges: %#v", filter.Address)
 			}
 			from, _ := strconv.ParseUint(strings.TrimPrefix(filter.FromBlock, "0x"), 16, 64)
 			to, _ := strconv.ParseUint(strings.TrimPrefix(filter.ToBlock, "0x"), 16, 64)
@@ -113,7 +114,9 @@ func (fake *fakeScanRPC) handler(t *testing.T) http.HandlerFunc {
 				}
 				for block := from; block <= to; block++ {
 					for index := 0; index < fake.matches[block]; index++ {
-						logs = append(logs, scanTestLog(block, index, scanTestOrderHash, fake.removedMatch))
+						entry := scanTestLog(block, index, scanTestOrderHash, fake.removedMatch)
+						entry["address"] = PolygonExchangeV3Address
+						logs = append(logs, entry)
 					}
 				}
 			} else {
@@ -233,7 +236,8 @@ func TestOrderFilledScanReportsMatchesAsEvidence(t *testing.T) {
 	fake := &fakeScanRPC{heads: []uint64{5064}, matches: map[uint64]int{4500: 1}}
 	scanner := newScanTest(t, fake)
 	evidence, err := scanner.ScanOrderFilled(context.Background(), scanRequest(3800, 4900, 30))
-	if err != nil || len(evidence.Matches) != 1 || evidence.Matches[0].BlockNumber != 4500 {
+	if err != nil || len(evidence.Matches) != 1 || evidence.Matches[0].BlockNumber != 4500 ||
+		evidence.Matches[0].Exchange != PolygonExchangeV3Address {
 		t.Fatalf("ScanOrderFilled() = %#v, %v; want the matching log", evidence.Matches, err)
 	}
 }

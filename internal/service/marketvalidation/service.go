@@ -197,6 +197,7 @@ func (service *Service) Validate(ctx context.Context, intent domain.OrderIntent)
 	}
 
 	params := domain.MarketValidationParams{
+		PolymarketVersion:    market.PolymarketVersion,
 		Mode:                 "LIVE_CHECK",
 		ValidatedAt:          now,
 		MarketObservedAt:     market.ObservedAt.UTC(),

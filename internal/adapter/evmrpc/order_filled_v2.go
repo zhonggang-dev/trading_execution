@@ -12,6 +12,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,7 +24,10 @@ const (
 	PolygonCTFExchangeV2Address = "0xe111180000d2663c0091e4f400237545b87b996b"
 	// PolygonNegRiskCTFExchangeV2Address is Polymarket's production neg-risk V2 exchange.
 	PolygonNegRiskCTFExchangeV2Address = "0xe2222d279d744050d28e00520010520000310f59"
+	// PolygonExchangeV3Address settles Protocol V2 positions for all market types.
+	PolygonExchangeV3Address = "0xe3333700ca9d93003f00f0f71f8515005f6c00aa"
 
+	// ExchangeV3 retained the CTFExchangeV2 event ABI, including fee, builder and metadata.
 	orderFilledV2Signature = "OrderFilled(bytes32,address,address,uint8,uint256,uint256,uint256,uint256,bytes32,bytes32)"
 	orderFilledV2Topic     = "0xd543adfd945773f1a62f74f0ee55a5e3b9b1a28262980ba90b1a89f2ea84d8ee"
 	polygonChainID         = uint64(137)
@@ -66,7 +70,7 @@ type OrderFilledEvidenceRequest struct {
 	TokenID         string
 }
 
-// OrderFilledEvidence is canonical, confirmed evidence emitted by a Polymarket V2 exchange.
+// OrderFilledEvidence is canonical, confirmed evidence emitted by a supported Polymarket exchange.
 // Integer amounts are returned as base-unit decimal strings so no precision is lost.
 type OrderFilledEvidence struct {
 	TransactionHash      string
@@ -525,7 +529,7 @@ func matchReceipt(receipt rpcReceipt, expected validatedEvidenceRequest) (OrderF
 		if err != nil {
 			return OrderFilledEvidence{}, err
 		}
-		if !isExpectedV2Exchange(logAddress) || len(logEntry.Topics) == 0 ||
+		if !slices.Contains(PolygonExchangeAddresses(), logAddress) || len(logEntry.Topics) == 0 ||
 			!equalFixedHex(logEntry.Topics[0], orderFilledV2Topic, 32) {
 			continue
 		}
@@ -540,10 +544,10 @@ func matchReceipt(receipt rpcReceipt, expected validatedEvidenceRequest) (OrderF
 		matches = append(matches, decoded)
 	}
 	if len(matches) == 0 {
-		return OrderFilledEvidence{}, fmt.Errorf("receipt contains no exact expected V2 OrderFilled event")
+		return OrderFilledEvidence{}, fmt.Errorf("receipt contains no exact expected OrderFilled event")
 	}
 	if len(matches) > 1 {
-		return OrderFilledEvidence{}, fmt.Errorf("receipt contains %d exact expected V2 OrderFilled events", len(matches))
+		return OrderFilledEvidence{}, fmt.Errorf("receipt contains %d exact expected OrderFilled events", len(matches))
 	}
 	return matches[0], nil
 }
@@ -658,8 +662,10 @@ func sameEvidence(left, right OrderFilledEvidence) bool {
 	return left == right
 }
 
-func isExpectedV2Exchange(address string) bool {
-	return address == PolygonCTFExchangeV2Address || address == PolygonNegRiskCTFExchangeV2Address
+// PolygonExchangeAddresses supplies a fresh allowlist for receipt matching,
+// cash attribution and negative fill evidence. Each path must see the same logs.
+func PolygonExchangeAddresses() []string {
+	return []string{PolygonCTFExchangeV2Address, PolygonNegRiskCTFExchangeV2Address, PolygonExchangeV3Address}
 }
 
 func addressFromTopic(value, field string) (string, error) {

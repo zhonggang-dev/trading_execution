@@ -105,6 +105,11 @@ func TestOrderFilledEvidenceReaderReadsBuyAndSellEvidence(t *testing.T) {
 			makerAmount: "2500000", takerAmount: "5000000", wantConfirmations: 6,
 		},
 		{
+			name: "SELL ExchangeV3 with fee", side: OrderSideSell,
+			exchange: PolygonExchangeV3Address, fee: "120",
+			makerAmount: "5000000", takerAmount: "2500000", wantConfirmations: 6,
+		},
+		{
 			name: "SELL neg-risk exchange with evidenced zero fee", side: OrderSideSell,
 			exchange: PolygonNegRiskCTFExchangeV2Address, fee: "0",
 			makerAmount: "5000000", takerAmount: "2500000", wantConfirmations: 6,
@@ -684,5 +689,36 @@ func TestOrderFilledV2TopicMatchesOfficialSignature(t *testing.T) {
 	computed := "0x" + hex.EncodeToString(hasher.Sum(nil))
 	if orderFilledV2Topic != computed {
 		t.Fatalf("pinned topic = %s, computed topic = %s", orderFilledV2Topic, computed)
+	}
+}
+
+func TestExchangeV3OrderFilledData(t *testing.T) {
+	// Seven event words from Polygon block 98875947, transaction
+	// 0x3da9acb2b4dd7bf7f415a920cbd2c6635c2e052db25c70bc6a4b02ada1f96648.
+	const token = "1140732876728510006404695172818619422940939404401992753840793427573529903105"
+	raw := receiptObject("0xe3333700cA9d93003F00f0F71f8515005F6c00Aa", OrderSideBuy, token, "0", "0", "0")
+	entry := raw["logs"].([]any)[0].(map[string]any)
+	entry["data"] = "0x" + strings.Repeat("0", 64) +
+		"0285a1c606ca80d22107f126bdd117357b000300000000000000000000000001" +
+		strings.Repeat("0", 58) + "ef0deb" + strings.Repeat("0", 58) + "fe502b" +
+		strings.Repeat("0", 3*64)
+	encoded, err := json.Marshal(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader, _ := readerForSequence(t, 4,
+		rpcResult("eth_getTransactionReceipt", encoded), rpcResult("eth_blockNumber", quotedResult("0x69")),
+		rpcResult("eth_getTransactionReceipt", encoded), rpcResult("eth_blockNumber", quotedResult("0x69")),
+	)
+	request := validEvidenceRequest(OrderSideBuy)
+	request.TokenID = token
+	got, err := reader.Read(context.Background(), request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ExchangeAddress != PolygonExchangeV3Address || got.TokenID != token || got.MakerAmountBaseUnits != "15666667" ||
+		got.TakerAmountBaseUnits != "16666667" || got.FeeBaseUnits != "0" ||
+		got.Builder != "0x"+strings.Repeat("0", 64) || got.Metadata != got.Builder {
+		t.Fatalf("ExchangeV3 evidence = %#v", got)
 	}
 }

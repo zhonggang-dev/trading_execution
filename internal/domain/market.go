@@ -2,6 +2,12 @@ package domain
 
 import "time"
 
+// The Gamma market version is independent of the CLOB API version.
+const (
+	PolymarketVersionV1 = "v1"
+	PolymarketVersionV2 = "v2"
+)
+
 // MarketOutcome 表示 Market Universe Service 返回的权威 Outcome 与 Token 映射，Index 用于稳定关联二元市场结果。
 type MarketOutcome struct {
 	Index   int    `json:"index"`
@@ -11,22 +17,26 @@ type MarketOutcome struct {
 
 // MarketSnapshot 表示供交易执行使用的最新 Market 元数据，不等同于策略订单簿快照。
 type MarketSnapshot struct {
-	MarketID        string          `json:"market_id"`
-	ConditionID     string          `json:"condition_id"`
-	Active          bool            `json:"active"`
-	Closed          bool            `json:"closed"`
-	Resolved        bool            `json:"resolved"`
-	ClosedAt        *time.Time      `json:"closed_at,omitempty"`
-	Paused          bool            `json:"paused"`
-	AcceptingOrders bool            `json:"accepting_orders"`
-	NegRisk         bool            `json:"neg_risk"`
-	TickSize        Decimal         `json:"tick_size"`
-	Outcomes        []MarketOutcome `json:"outcomes"`
-	ObservedAt      time.Time       `json:"observed_at"`
+	PolymarketVersion string          `json:"polymarket_version,omitempty"`
+	MarketID          string          `json:"market_id"`
+	ConditionID       string          `json:"condition_id"`
+	Active            bool            `json:"active"`
+	Closed            bool            `json:"closed"`
+	Resolved          bool            `json:"resolved"`
+	ClosedAt          *time.Time      `json:"closed_at,omitempty"`
+	Paused            bool            `json:"paused"`
+	AcceptingOrders   bool            `json:"accepting_orders"`
+	NegRisk           bool            `json:"neg_risk"`
+	TickSize          Decimal         `json:"tick_size"`
+	Outcomes          []MarketOutcome `json:"outcomes"`
+	ObservedAt        time.Time       `json:"observed_at"`
 }
 
 // MarketValidation 表示随订单持久化并传给交易所适配器的不可变执行时校验证据。
 type MarketValidation struct {
+	// The exchange used for settlement must agree with the signing domain,
+	// even when a later Gamma response is unavailable or has changed.
+	PolymarketVersion    string    `json:"polymarket_version,omitempty"`
 	Mode                 string    `json:"mode"`
 	ValidatedAt          time.Time `json:"validated_at"`
 	MarketObservedAt     time.Time `json:"market_observed_at,omitempty"`

@@ -38,6 +38,7 @@ func (source *fakeBooks) Capture(_ context.Context, _ time.Time, targets []domai
 // TestValidateAcceptsCurrentTradableMarket 验证 Validate Accepts Current Tradable Market 场景下的行为。
 func TestValidateAcceptsCurrentTradableMarket(t *testing.T) {
 	now, intent, market, book := validFixtures()
+	market.PolymarketVersion = domain.PolymarketVersionV2
 	books := &fakeBooks{books: []domain.OrderBookSnapshot{book}}
 	service := newValidator(t, now, market, books)
 
@@ -45,7 +46,7 @@ func TestValidateAcceptsCurrentTradableMarket(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Validate() error = %v", err)
 	}
-	if validation.Mode != "LIVE_CHECK" || validation.TokenID != "token-yes" ||
+	if validation.Mode != "LIVE_CHECK" || validation.TokenID != "token-yes" || validation.PolymarketVersion != domain.PolymarketVersionV2 ||
 		validation.OutcomeIndex != 0 || validation.BestAsk != "0.51" || validation.TickSize != "0.01" {
 		t.Fatalf("Validate() = %#v", validation)
 	}

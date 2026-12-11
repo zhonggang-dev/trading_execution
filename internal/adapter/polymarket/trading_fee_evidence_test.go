@@ -385,3 +385,80 @@ func TestApplyFillFeeEvidenceAcceptsNonTerminatingSettlementPrice(t *testing.T) 
 		t.Fatal("incorrect chain fee was accepted for a non-terminating settlement price")
 	}
 }
+
+func TestFillEvidenceUsesTheValidatedExchange(t *testing.T) {
+	for _, tc := range []struct {
+		name, version     string
+		negRisk           bool
+		exchange, emitted string
+		reject            bool
+	}{
+		{"legacy order", "", false, polygonExchangeV2, polygonExchangeV2, false},
+		{"legacy neg risk", "v1", true, polygonNegRiskExchangeV2, polygonNegRiskExchangeV2, false},
+		{"protocol v2", "v2", false, ExchangeV3Address, ExchangeV3Address, false},
+		{"protocol v2 neg risk", "v2", true, ExchangeV3Address, ExchangeV3Address, false},
+		{"wrong exchange", "v2", true, ExchangeV3Address, polygonNegRiskExchangeV2, true},
+		{"unknown version", "v3", false, "", "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			evidence := feeEvidence()
+			evidence.ExchangeAddress = strings.ToLower(tc.emitted)
+			client := TradingClient{feeEvidence: feeEvidenceSourceFunc(func(_ context.Context, req FillFeeEvidenceRequest) (FillFeeEvidence, error) {
+				if tc.exchange == "" || !strings.EqualFold(req.ExpectedExchangeAddress, tc.exchange) {
+					t.Fatalf("unexpected settlement exchange %q", req.ExpectedExchangeAddress)
+				}
+				return evidence, nil
+			})}
+			order := domain.Order{MarketValidation: &domain.MarketValidation{
+				PolymarketVersion: tc.version, NegRisk: tc.negRisk, TickSize: "0.01", TokenID: "7",
+			}}
+			fill, err := client.attachFillFeeEvidence(context.Background(), TradingAccount{FunderAddress: evidence.MakerAddress},
+				order, feeEvidenceFill(domain.LiquidityRoleTaker), marketFeeSchedule{Rate: "0.25", Exponent: "2", TakerOnly: true})
+			if tc.reject {
+				if err == nil {
+					t.Fatal("accepted evidence from wrong exchange or unknown protocol")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if fill.SettlementEvidence == nil || fill.SettlementEvidence.ExchangeAddress != evidence.ExchangeAddress ||
+				!fill.GrossNotional.Equal("50") || !fill.TotalFee.Equal("1.5625") {
+				t.Fatalf("invalid settlement result %v", fill)
+			}
+		})
+	}
+}
+
+func TestExchangeV3BuySettlesUsingEventCashAndFee(t *testing.T) {
+	// Base-unit amounts and fee curve from Polygon block 98875947. Use the
+	// service's zero-builder order to exercise the existing allocation proof.
+	fill := feeEvidenceFill(domain.LiquidityRoleTaker)
+	fill.Shares, fill.Price = "16.666667", "0.06"
+	fill.TokenID = "1140732876728510006404695172818619422940939404401992753840793427573529903104"
+	fill.TransactionHash = "0x" + strings.Repeat("a", 64)
+	fill.VenueOrderID = "0x" + strings.Repeat("b", 64)
+	evidence := feeEvidence()
+	evidence.ExchangeAddress = strings.ToLower(ExchangeV3Address)
+	evidence.MakerAddress = "0x" + strings.Repeat("c", 40)
+	evidence.BlockHash = "0x" + strings.Repeat("d", 64)
+	evidence.TransactionHash, evidence.OrderHash, evidence.TokenID = fill.TransactionHash, fill.VenueOrderID, fill.TokenID
+	evidence.MakerAmountBaseUnits, evidence.TakerAmountBaseUnits, evidence.TotalFeeBaseUnits = "1000000", "16666667", "47000"
+	result, err := applyFillFeeEvidence(fill,
+		marketFeeSchedule{Rate: "0.05", Exponent: "1", TakerOnly: true}, evidence,
+		"0.01", ExchangeV3Address, evidence.MakerAddress, zeroBytes32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.GrossNotional.Equal("1") || !result.TotalFee.Equal("0.047") {
+		t.Fatalf("cash=%s fee=%s", result.GrossNotional, result.TotalFee)
+	}
+	now := time.Now().UTC()
+	result.Key, result.OrderID, result.ExecutionAccountID, result.MarketID = "fill-v3", "order-v3", "wallet-test", "market-v3"
+	result.Status, result.ConfirmedAt, result.MatchedAt, result.ObservedAt = domain.FillStatusConfirmed, &now, now, now
+	result.NetCashDelta = "-1.047"
+	if err := result.Normalize().ValidateAccounting(); err != nil {
+		t.Fatal(err)
+	}
+}

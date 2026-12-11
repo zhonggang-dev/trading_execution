@@ -3,6 +3,7 @@ package polymarket
 import (
 	"context"
 	"fmt"
+	"math/big"
 	"strings"
 	"time"
 
@@ -50,9 +51,15 @@ func (venue *ConditionalFundingVenue) checkPlace(ctx context.Context, order doma
 			nil,
 		)
 	}
-	allowance, err := venue.source.GetBalanceAllowance(
-		ctx, order.Intent.ExecutionAccountID, BalanceAssetConditional, order.Intent.TokenID,
-	)
+	requiredExchange, err := ExchangeForMarket(*order.MarketValidation)
+	if err != nil {
+		return err
+	}
+	asset := BalanceAssetConditional
+	if requiredExchange == ExchangeV3Address {
+		asset = BalanceAssetConditionalV2
+	}
+	allowance, err := venue.source.GetBalanceAllowance(ctx, order.Intent.ExecutionAccountID, asset, order.Intent.TokenID)
 	if err != nil {
 		return preSubmitFundingRejection(
 			"CLOB_CONDITIONAL_FUNDING_CHECK_FAILED",
@@ -60,14 +67,10 @@ func (venue *ConditionalFundingVenue) checkPlace(ctx context.Context, order doma
 			err,
 		)
 	}
-	requiredExchange := StandardExchangeV2Address
-	if order.MarketValidation.NegRisk {
-		requiredExchange = NegRiskExchangeV2Address
-	}
 	if !allowance.RequiredAllowancesPositive(requiredExchange) {
 		return preSubmitFundingRejection(
 			"CLOB_CONDITIONAL_ALLOWANCE_INSUFFICIENT",
-			"SELL outcome token is not approved for the validated CLOB V2 exchange",
+			"SELL outcome token is not approved for the validated exchange",
 			nil,
 		)
 	}
@@ -86,6 +89,43 @@ func (venue *ConditionalFundingVenue) checkPlace(ctx context.Context, order doma
 			"SELL outcome-token balance is below the requested size",
 			err,
 		)
+	}
+	return nil
+}
+
+// Protocol V2 has an independent spender. Compare both the collateral balance
+// and that spender's allowance against the wire notional plus the same fee
+// bound as the ledger. Wire amounts are integers in millionths, including the
+// smaller share quantity of a depth-capped emulated IOC.
+func (client *TradingClient) checkExchangeV3Buy(ctx context.Context, order domain.Order, wire signedOrderV2) error {
+	notional, err := parseUint256(wire.MakerAmount)
+	if err != nil {
+		return err
+	}
+	var fee *big.Rat
+	if perShare, known := order.MarketValidation.BuyFeeReserve.VenueMaxFeePerShare(); known {
+		fee, err = perShare.Multiply(domain.Decimal(wire.TakerAmount))
+	} else {
+		fee, err = client.maxBuyFeeRateBPS.Multiply(domain.Decimal(wire.MakerAmount))
+		if err == nil {
+			fee.Quo(fee, big.NewRat(10000, 1))
+		}
+	}
+	if err != nil || fee.Sign() < 0 {
+		return newInvalidError("CLOB_BUY_FEE_BOUND_INVALID", "could not calculate the V2 BUY fee bound")
+	}
+	required := new(big.Rat).Add(new(big.Rat).SetInt(notional), fee)
+	funding, err := client.GetBalanceAllowance(ctx, order.Intent.ExecutionAccountID, BalanceAssetCollateral, "")
+	if err != nil {
+		return preSubmitFundingRejection("CLOB_COLLATERAL_FUNDING_CHECK_FAILED", "could not check ExchangeV3 collateral", err)
+	}
+	allowance, err := parseUint256(funding.Allowances[strings.ToLower(ExchangeV3Address)])
+	if err != nil || new(big.Rat).SetInt(allowance).Cmp(required) < 0 {
+		return preSubmitFundingRejection("CLOB_COLLATERAL_ALLOWANCE_INSUFFICIENT", "ExchangeV3 pUSD allowance does not cover BUY spend and fees", err)
+	}
+	balance, err := parseUint256(funding.Balance)
+	if err != nil || new(big.Rat).SetInt(balance).Cmp(required) < 0 {
+		return preSubmitFundingRejection("CLOB_COLLATERAL_BALANCE_INSUFFICIENT", "pUSD balance does not cover BUY spend and fees", err)
 	}
 	return nil
 }

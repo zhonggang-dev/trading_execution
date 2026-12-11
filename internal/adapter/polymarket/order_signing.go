@@ -19,12 +19,13 @@ import (
 const (
 	ctfExchangeDomainName      = "Polymarket CTF Exchange"
 	ctfExchangeDomainVersion   = "2"
+	exchangeV3DomainVersion    = "3"
 	depositWalletDomainName    = "DepositWallet"
 	depositWalletDomainVersion = "1"
 	zeroBytes32                = "0x0000000000000000000000000000000000000000000000000000000000000000"
 	polygonChainID             = int64(137)
-	polygonExchangeV2          = "0xE111180000d2663C0091e4f400237545B87B996B"
-	polygonNegRiskExchangeV2   = "0xe2222d279d744050d28e00520010520000310F59"
+	polygonExchangeV2          = StandardExchangeV2Address
+	polygonNegRiskExchangeV2   = NegRiskExchangeV2Address
 )
 
 const (
@@ -74,10 +75,36 @@ type orderBuilder struct {
 	iocLifetime  time.Duration
 }
 
+// ExchangeForMarket is shared by signing, funding checks and settlement.
+// Historical orders persisted before market versioning all used CTFExchangeV2.
+func ExchangeForMarket(validation domain.MarketValidation) (string, error) {
+	switch validation.PolymarketVersion {
+	case domain.PolymarketVersionV2:
+		return ExchangeV3Address, nil
+	case domain.PolymarketVersionV1, "":
+		if validation.NegRisk {
+			return NegRiskExchangeV2Address, nil
+		}
+		return StandardExchangeV2Address, nil
+	default:
+		return "", newInvalidError("POLYMARKET_MARKET_VERSION_INVALID", "unsupported Polymarket market version")
+	}
+}
+
 // build 校验订单精度并构建签名后的 CLOB 提交载荷。
 func (builder orderBuilder) build(ctx context.Context, order domain.Order, account TradingAccount) (postOrderPayload, string, error) {
 	if order.MarketValidation == nil {
 		return postOrderPayload{}, "", newInvalidError("MARKET_VALIDATION_REQUIRED", "persisted market validation is required before signing")
+	}
+	if order.MarketValidation.PolymarketVersion == "" {
+		return postOrderPayload{}, "", newInvalidError("POLYMARKET_MARKET_VERSION_INVALID", "signing requires a validated Polymarket market version")
+	}
+	exchange, err := ExchangeForMarket(*order.MarketValidation)
+	if err != nil {
+		return postOrderPayload{}, "", err
+	}
+	if exchange == ExchangeV3Address && order.MarketValidation.TokenID != order.Intent.TokenID {
+		return postOrderPayload{}, "", newInvalidError("OUTCOME_TOKEN_MISMATCH", "order token does not match the validated position id")
 	}
 	wireIntent, err := placementIntent(order)
 	if err != nil {
@@ -127,10 +154,6 @@ func (builder orderBuilder) build(ctx context.Context, order domain.Order, accou
 		// Deposit Wallet orders are authored by the contract wallet. The EOA
 		// controls it by signing the outer ERC-7739 TypedDataSign envelope.
 		signerAddress = account.FunderAddress
-	}
-	exchange := polygonExchangeV2
-	if order.MarketValidation.NegRisk {
-		exchange = polygonNegRiskExchangeV2
 	}
 	digestInput := orderDigestInput{
 		ChainID:       builder.chainID,
@@ -237,10 +260,14 @@ func buildOrderHashes(input orderDigestInput) (orderHashes, error) {
 	if err != nil {
 		return orderHashes{}, err
 	}
+	version := ctfExchangeDomainVersion
+	if strings.EqualFold(input.Exchange, ExchangeV3Address) {
+		version = exchangeV3DomainVersion
+	}
 	domainSeparator := keccak256(concatWords(
 		keccak256([]byte(eip712DomainType)),
 		keccak256([]byte(ctfExchangeDomainName)),
-		keccak256([]byte(ctfExchangeDomainVersion)),
+		keccak256([]byte(version)),
 		uint256Word(big.NewInt(input.ChainID)),
 		domainAddress,
 	))
