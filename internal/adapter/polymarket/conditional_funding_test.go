@@ -3,12 +3,51 @@ package polymarket
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/UniPat-AI/trading_execution/internal/domain"
 	"github.com/UniPat-AI/trading_execution/internal/port"
 )
+
+func TestConditionalFundingVenueUsesV2PositionNamespace(t *testing.T) {
+	for _, tc := range []struct {
+		exchange string
+		accepted bool
+	}{
+		{ExchangeV3Address, true},
+		{NegRiskExchangeV2Address, false},
+	} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			q := r.URL.Query()
+			if r.Method != http.MethodGet || r.URL.Path != "/balance-allowance" ||
+				q.Get("asset_type") != "CONDITIONAL-V2" || q.Get("token_id") != "7" {
+				t.Error("wrong V2 position balance request")
+			}
+			writeTestJSON(w, map[string]any{"balance": "2500000", "allowances": map[string]string{tc.exchange: "1"}})
+		}))
+		defer server.Close()
+		underlying := &conditionalFundingFakeVenue{}
+		client := newTestTradingClient(t, server.URL, time.Now())
+		venue, err := NewConditionalFundingVenue(underlying, client)
+		if err != nil {
+			t.Fatal(err)
+		}
+		order := conditionalFundingSellOrder(true, "2.5")
+		order.MarketValidation.PolymarketVersion = domain.PolymarketVersionV2
+		order.MarketValidation.TokenID = order.Intent.TokenID
+		_, err = venue.Place(t.Context(), order)
+		if (err == nil) != tc.accepted || (underlying.placeCalls == 1) != tc.accepted {
+			t.Fatalf("approval for %s: Place returned %v, calls=%d", tc.exchange, err, underlying.placeCalls)
+		}
+	}
+	if _, err := balanceAllowanceQuery(TradingAccount{}, BalanceAssetConditionalV2, ""); err == nil {
+		t.Fatal("V2 position funding query accepted an empty token")
+	}
+}
 
 func TestConditionalFundingVenueChecksExactSellBalanceAndExchange(t *testing.T) {
 	source := &conditionalFundingSource{result: BalanceAllowance{

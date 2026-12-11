@@ -33,7 +33,7 @@ type OrderFilledScanParams struct {
 	Now                   func() time.Time
 }
 
-// OrderFilledScanner proves that no Polymarket V2 exchange emitted an
+// OrderFilledScanner proves that no supported Polymarket exchange emitted an
 // OrderFilled event for one order hash in a confirmed block range. Every
 // failure, incomplete read, head regression or reorganization is an error;
 // the caller must treat an error as "unknown", never as "no fill".
@@ -75,12 +75,12 @@ func NewOrderFilledScanner(params OrderFilledScanParams) (*OrderFilledScanner, e
 	return &OrderFilledScanner{
 		rpc: rpc, confirmations: params.RequiredConfirmations, chunkBlocks: params.ChunkBlocks,
 		rpcHost: host, now: params.Now,
-		exchanges: []string{PolygonCTFExchangeV2Address, PolygonNegRiskCTFExchangeV2Address},
+		exchanges: PolygonExchangeAddresses(),
 	}, nil
 }
 
 // ScanOrderFilled scans [first block not newer than FromNotAfter, head minus
-// confirmations] for OrderFilled(orderHash) on both V2 exchanges. Matches are
+// confirmations] for OrderFilled(orderHash) on all supported exchanges. Matches are
 // returned as evidence, not as an error.
 func (scanner *OrderFilledScanner) ScanOrderFilled(
 	ctx context.Context, request domain.NoFillChainScanRequest,
@@ -250,7 +250,7 @@ func (scanner *OrderFilledScanner) firstBlockNotAfter(
 }
 
 // control proves the backend serves OrderFilled logs for one sampled block.
-// An empty answer fails the scan: the two V2 exchanges emit fills in almost
+// An empty answer fails the scan: Polymarket exchanges emit fills in almost
 // every block, so an empty sample is more likely a backend that has not
 // indexed the range than a quiet block. Substituting a neighbouring block
 // would forgive exactly that anomaly; the next evaluation samples again.
@@ -282,7 +282,7 @@ func (scanner *OrderFilledScanner) isExchange(address string) bool {
 func (scanner *OrderFilledScanner) validateControlLog(entry rpcLog, block uint64) error {
 	address, err := normalizedAddress(entry.Address)
 	if err != nil || !scanner.isExchange(address) {
-		return fmt.Errorf("log address %q is not a V2 exchange", entry.Address)
+		return fmt.Errorf("log address %q is not a supported exchange", entry.Address)
 	}
 	if entry.Removed != nil && *entry.Removed {
 		return fmt.Errorf("log was removed by a reorganization")
@@ -300,7 +300,7 @@ func (scanner *OrderFilledScanner) validateControlLog(entry rpcLog, block uint64
 func (scanner *OrderFilledScanner) decodeMatch(entry rpcLog, orderHash string, fromBlock, toBlock uint64) (domain.NoFillChainMatch, error) {
 	address, err := normalizedAddress(entry.Address)
 	if err != nil || !scanner.isExchange(address) {
-		return domain.NoFillChainMatch{}, fmt.Errorf("log address %q is not a V2 exchange", entry.Address)
+		return domain.NoFillChainMatch{}, fmt.Errorf("log address %q is not a supported exchange", entry.Address)
 	}
 	if entry.Removed != nil && *entry.Removed {
 		return domain.NoFillChainMatch{}, fmt.Errorf("log was removed by a reorganization")

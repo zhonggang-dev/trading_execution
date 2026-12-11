@@ -95,13 +95,15 @@ type FillFeeEvidenceSource interface {
 type BalanceAssetType string
 
 const (
-	BalanceAssetCollateral  BalanceAssetType = "COLLATERAL"
-	BalanceAssetConditional BalanceAssetType = "CONDITIONAL"
+	BalanceAssetCollateral    BalanceAssetType = "COLLATERAL"
+	BalanceAssetConditional   BalanceAssetType = "CONDITIONAL"
+	BalanceAssetConditionalV2 BalanceAssetType = "CONDITIONAL-V2"
 
-	// Production CLOB V2 spends pUSD through both exchange contracts. A wallet
-	// that has approved only one of them is not ready for arbitrary markets.
+	// Legacy CTF markets have distinct exchanges. Protocol V2 uses one
+	// exchange for all markets, including negative-risk positions.
 	StandardExchangeV2Address = "0xE111180000d2663C0091e4f400237545B87B996B"
 	NegRiskExchangeV2Address  = "0xe2222d279d744050d28e00520010520000310F59"
+	ExchangeV3Address         = "0xe3333700cA9d93003F00f0F71f8515005F6c00Aa"
 	PUSDAddress               = "0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB"
 )
 

@@ -48,6 +48,7 @@ var _ port.MarketUniverse = (*Client)(nil)
 // gammaMarket 只声明执行链路信任的 Gamma 字段。指针用于区分 false 与缺失/null。
 type gammaMarket struct {
 	ID                    flexibleString  `json:"id"`
+	Version               string          `json:"version"`
 	ConditionID           string          `json:"conditionId"`
 	Active                *bool           `json:"active"`
 	Closed                *bool           `json:"closed"`
@@ -58,6 +59,8 @@ type gammaMarket struct {
 	OrderPriceMinTickSize json.RawMessage `json:"orderPriceMinTickSize"`
 	Outcomes              flexibleStrings `json:"outcomes"`
 	CLOBTokenIDs          flexibleStrings `json:"clobTokenIds"`
+	PositionIDs           []string        `json:"positionIds"`
+	ResolutionStatus      string          `json:"resolutionStatus"`
 	UMAResolutionStatus   string          `json:"umaResolutionStatus"`
 }
 
@@ -249,7 +252,17 @@ func mapMarket(raw gammaMarket, requestedConditionID string, observedAt time.Tim
 	if err != nil {
 		return domain.MarketSnapshot{}, fmt.Errorf("Gamma market %q has invalid orderPriceMinTickSize: %w", requestedConditionID, err)
 	}
-	outcomes, err := mapOutcomes(raw.Outcomes, raw.CLOBTokenIDs)
+	var assetIDs []string
+	var resolutionStatus string
+	switch raw.Version {
+	case domain.PolymarketVersionV1:
+		assetIDs, resolutionStatus = raw.CLOBTokenIDs, raw.UMAResolutionStatus
+	case domain.PolymarketVersionV2:
+		assetIDs, resolutionStatus = raw.PositionIDs, raw.ResolutionStatus
+	default:
+		return domain.MarketSnapshot{}, fmt.Errorf("Gamma market %q has missing or unsupported version %q", requestedConditionID, raw.Version)
+	}
+	outcomes, err := mapOutcomes(raw.Outcomes, assetIDs)
 	if err != nil {
 		return domain.MarketSnapshot{}, fmt.Errorf("Gamma market %q has invalid outcome mapping: %w", requestedConditionID, err)
 	}
@@ -258,24 +271,25 @@ func mapMarket(raw gammaMarket, requestedConditionID string, observedAt time.Tim
 	if err != nil {
 		return domain.MarketSnapshot{}, fmt.Errorf("Gamma market %q has invalid closedTime: %w", requestedConditionID, err)
 	}
-	resolved := strings.EqualFold(strings.TrimSpace(raw.UMAResolutionStatus), "resolved")
+	resolved := strings.EqualFold(strings.TrimSpace(resolutionStatus), "resolved")
 	if err := validateState(raw, resolved, closedAt, observedAt); err != nil {
 		return domain.MarketSnapshot{}, fmt.Errorf("Gamma market %q has inconsistent state: %w", requestedConditionID, err)
 	}
 
 	return domain.MarketSnapshot{
-		MarketID:        marketID,
-		ConditionID:     requestedConditionID,
-		Active:          *raw.Active,
-		Closed:          *raw.Closed,
-		Resolved:        resolved,
-		ClosedAt:        closedAt,
-		Paused:          !*raw.EnableOrderBook,
-		AcceptingOrders: *raw.AcceptingOrders,
-		NegRisk:         *raw.NegRisk,
-		TickSize:        tickSize,
-		Outcomes:        outcomes,
-		ObservedAt:      observedAt,
+		PolymarketVersion: raw.Version,
+		MarketID:          marketID,
+		ConditionID:       requestedConditionID,
+		Active:            *raw.Active,
+		Closed:            *raw.Closed,
+		Resolved:          resolved,
+		ClosedAt:          closedAt,
+		Paused:            !*raw.EnableOrderBook,
+		AcceptingOrders:   *raw.AcceptingOrders,
+		NegRisk:           *raw.NegRisk,
+		TickSize:          tickSize,
+		Outcomes:          outcomes,
+		ObservedAt:        observedAt,
 	}, nil
 }
 
@@ -303,7 +317,7 @@ func validateState(raw gammaMarket, resolved bool, closedAt *time.Time, observed
 	return nil
 }
 
-// mapOutcomes 保持 Gamma outcomes 与 clobTokenIds 的索引对应关系。
+// mapOutcomes 保持 Gamma outcomes 与该协议交易 ID 的索引对应关系。
 func mapOutcomes(names, tokenIDs []string) ([]domain.MarketOutcome, error) {
 	if len(names) != 2 || len(tokenIDs) != 2 {
 		return nil, fmt.Errorf("binary market requires exactly two outcomes and two token ids")

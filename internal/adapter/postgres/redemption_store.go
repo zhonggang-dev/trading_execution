@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/UniPat-AI/trading_execution/internal/adapter/evmrpc"
 	"github.com/UniPat-AI/trading_execution/internal/domain"
 	"github.com/UniPat-AI/trading_execution/internal/port"
 )
@@ -51,9 +52,21 @@ func (store *RedemptionStore) requireManaged(redemption domain.Redemption) error
 	return nil
 }
 
-// SyncPendingRedemptions discovers only already-settled managed positions. A
-// residual immutable baseline or inconsistent neg-risk identity is persisted
-// as MANUAL_REVIEW, never silently swept into a wallet-wide redemption.
+const positionManagerReview = "ExchangeV3 positions require separate PositionManager redemption"
+
+// The opening fill identifies which ledger holds a lot. ExchangeV3 shares
+// cannot be redeemed by either of the legacy CTF adapters.
+const positionManagerLotSQL = `EXISTS (
+	SELECT 1 FROM execution_fills opening
+	WHERE opening.fill_key=lot.opening_fill_key
+	  AND opening.execution_account_id=lot.execution_account_id
+	  AND LOWER(opening.condition_id)=LOWER(lot.condition_id)
+	  AND opening.token_id=lot.token_id
+	  AND opening.settlement_evidence->>'exchange_address'='` + evmrpc.PolygonExchangeV3Address + `'
+)`
+
+// SyncPendingRedemptions discovers settled managed positions and flags any
+// condition that cannot safely be redeemed through the CTF adapters.
 func (store *RedemptionStore) SyncPendingRedemptions(ctx context.Context) error {
 	_, err := store.db.ExecContext(ctx, `
 		WITH baseline_remaining AS (
@@ -67,6 +80,7 @@ func (store *RedemptionStore) SyncPendingRedemptions(ctx context.Context) error 
 			       COALESCE(BOOL_AND(lot.neg_risk), FALSE) AS neg_risk,
 			       COUNT(DISTINCT lot.neg_risk) AS neg_risk_values,
 			       COUNT(*) FILTER (WHERE lot.lot_id IS NULL OR lot.neg_risk IS NULL) AS invalid_lots,
+			       BOOL_OR(`+positionManagerLotSQL+`) AS has_position_manager_lot,
 			       COALESCE(MAX(baseline.shares),0) AS baseline_shares
 			FROM execution_positions position
 			JOIN execution_accounts account USING (execution_account_id)
@@ -87,8 +101,10 @@ func (store *RedemptionStore) SyncPendingRedemptions(ctx context.Context) error 
 			status, last_error, next_attempt_at
 		)
 		SELECT execution_account_id, condition_id, wallet_address, neg_risk,
-		       CASE WHEN invalid_lots<>0 OR neg_risk_values<>1 OR baseline_shares<>0 THEN 'MANUAL_REVIEW' ELSE 'READY' END,
+		       CASE WHEN has_position_manager_lot OR invalid_lots<>0 OR neg_risk_values<>1 OR baseline_shares<>0
+		            THEN 'MANUAL_REVIEW' ELSE 'READY' END,
 		       CASE
+		         WHEN has_position_manager_lot THEN $2
 		         WHEN invalid_lots<>0 THEN 'settled position is missing complete settled-lot identity'
 		         WHEN neg_risk_values<>1 THEN 'settled lots do not have one complete neg_risk identity'
 		         WHEN baseline_shares<>0 THEN 'unmanaged baseline shares remain for this condition'
@@ -96,7 +112,9 @@ func (store *RedemptionStore) SyncPendingRedemptions(ctx context.Context) error 
 		       END,
 		       clock_timestamp()
 		FROM candidates
-			ON CONFLICT (execution_account_id, condition_id) DO NOTHING`, store.accountIDs)
+		ON CONFLICT (execution_account_id, condition_id) DO UPDATE
+		SET status='MANUAL_REVIEW', last_error=EXCLUDED.last_error, updated_at=clock_timestamp()
+		WHERE polymarket_redemptions.status='READY' AND EXCLUDED.last_error=$2`, store.accountIDs, positionManagerReview)
 	if err != nil {
 		return fmt.Errorf("sync pending Polymarket redemptions: %w", err)
 	}
@@ -206,14 +224,21 @@ func (store *RedemptionStore) BeginRedemptionSubmission(
 	// fetch the same nonce and be rejected. The check shares the account lock and
 	// transaction with the status write below, so two submissions can never both
 	// pass it.
-	var busy bool
+	var busy, hasPositionManagerLot bool
 	if err := tx.QueryRowContext(ctx, `
 		SELECT EXISTS (
 			SELECT 1 FROM polymarket_redemptions other
 			WHERE other.execution_account_id=$1 AND other.condition_id<>$2
 			  AND other.status IN ('APPROVAL_SUBMITTING','APPROVAL_SUBMITTED','REDEEM_SUBMITTING','REDEEM_SUBMITTED')
-		)`, redemption.ExecutionAccountID, redemption.ConditionID).Scan(&busy); err != nil {
-		return fmt.Errorf("check in-flight redemptions of the wallet: %w", err)
+		), EXISTS (
+			SELECT 1 FROM position_lots lot
+			WHERE lot.execution_account_id=$1 AND LOWER(lot.condition_id)=$2
+			  AND lot.remaining_shares>0 AND `+positionManagerLotSQL+`
+		)`, redemption.ExecutionAccountID, redemption.ConditionID).Scan(&busy, &hasPositionManagerLot); err != nil {
+		return fmt.Errorf("check wallet redemption eligibility: %w", err)
+	}
+	if hasPositionManagerLot {
+		return fmt.Errorf(positionManagerReview)
 	}
 	if busy {
 		return port.ErrRedemptionWalletBusy

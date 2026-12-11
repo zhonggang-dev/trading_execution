@@ -10,6 +10,8 @@ import (
 	"github.com/UniPat-AI/trading_execution/internal/domain"
 )
 
+const PolymarketPositionManagerAddress = "0x006f54f7f9a22e0000cc2ab60031000000ae9fef"
+
 const transferTopic = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
 
 // ReadExternalSell verifies a confirmed maker SELL and its actual ERC20 cash
@@ -20,6 +22,11 @@ func (reader *OrderFilledEvidenceReader) ReadExternalSell(ctx context.Context, r
 	evidence, err := reader.Read(ctx, request)
 	if err != nil {
 		return evidence, err
+	}
+	// Historical sell repair verifies CTF outflows and remaining CTF shares.
+	// It cannot use a PositionManager receipt as evidence for either.
+	if evidence.ExchangeAddress == PolygonExchangeV3Address {
+		return OrderFilledEvidence{}, fmt.Errorf("external sell repair requires a CTF exchange")
 	}
 	receipt, err := reader.getTransactionReceipt(ctx, evidence.TransactionHash)
 	if err != nil {
@@ -98,11 +105,11 @@ func (reader *OrderFilledEvidenceReader) ReadTokenBalance(ctx context.Context, c
 	if err = json.Unmarshal(raw, &result); err != nil || len(result) != 66 || !strings.HasPrefix(result, "0x") {
 		return "", fmt.Errorf("invalid balance result")
 	}
-	units, ok := new(big.Int).SetString(result[2:], 16)
-	if !ok {
-		return "", fmt.Errorf("invalid balance units")
+	word, err := decodeFixedHex(result, 32, "balance units")
+	if err != nil {
+		return "", err
 	}
-	return formatUnits(units, 6), nil
+	return formatUnits(new(big.Int).SetBytes(word), 6), nil
 }
 
 // ObservedBlock supplies a common block for a repair's asset snapshot.
@@ -119,6 +126,36 @@ func (reader *OrderFilledEvidenceReader) GetKnownPositionBalance(ctx context.Con
 	if chain != 137 {
 		return "", fmt.Errorf("expected Polygon")
 	}
-	value, err := reader.ReadTokenBalance(ctx, PolymarketConditionalTokensAddress, wallet, token, "latest")
-	return domain.Decimal(value), err
+	if _, err := canonicalUint256Decimal(token, "position id"); err != nil {
+		return "", err
+	}
+	head, err := reader.getLatestBlock(ctx)
+	if err != nil {
+		return "", err
+	}
+	if err := reader.observeLatestBlock(head); err != nil {
+		return "", err
+	}
+	if head < reader.requiredConfirmations {
+		return "", fmt.Errorf("insufficient Polygon history to confirm a position balance")
+	}
+	// Legacy ledger positions have no protocol tag. Query both ERC-1155
+	// ledgers at one height and reject conflicting positive balances.
+	block := fmt.Sprintf("0x%x", head-reader.requiredConfirmations)
+	balance := domain.Decimal("0")
+	for _, contract := range []string{PolymarketConditionalTokensAddress, PolymarketPositionManagerAddress} {
+		raw, err := reader.ReadTokenBalance(ctx, contract, wallet, token, block)
+		if err != nil {
+			return "", fmt.Errorf("read position balance from %s: %w", contract, err)
+		}
+		value := domain.Decimal(raw)
+		if value.Equal("0") {
+			continue
+		}
+		if !balance.Equal("0") {
+			return "", fmt.Errorf("position has balances on both CTF and PositionManager")
+		}
+		balance = value
+	}
+	return balance, nil
 }

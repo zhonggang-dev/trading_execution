@@ -82,6 +82,9 @@ func (fake *fakeCLOB) UpdateBalanceAllowance(_ context.Context, _ string, _ poly
 	return nil
 }
 func (fake *fakeCLOB) Place(_ context.Context, order domain.Order) (port.VenueOrder, error) {
+	if order.MarketValidation.PolymarketVersion != domain.PolymarketVersionV1 {
+		return port.VenueOrder{}, fmt.Errorf("expected a verified CTF position")
+	}
 	fake.rec.add("WRITE clob.place %s %s %s@%s %s neg=%t", order.Intent.TokenID, order.Intent.Side, order.Intent.Size,
 		order.Intent.Price, order.Intent.TimeInForce, order.MarketValidation.NegRisk)
 	if err := fake.placeError[order.Intent.TokenID]; err != nil {
@@ -290,6 +293,24 @@ func TestSellSkipsWhenChainBalanceIsZero(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "链上 CTF 余额为 0") {
 		t.Fatalf("output:\n%s", out.String())
+	}
+}
+
+type unreadableCTF struct{ *fakeChain }
+
+func (unreadableCTF) CTFBalance(context.Context, string, string) (*big.Int, error) {
+	return nil, fmt.Errorf("unavailable")
+}
+
+func TestSellSkipsWhenCTFIdentityIsUnconfirmed(t *testing.T) {
+	work, rec, _, chain, out := newFixture(true)
+	work.chain = unreadableCTF{chain}
+	work.opts.only = onlySell
+	if _, err := work.run(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.writes()) != 0 || !strings.Contains(out.String(), "无法确认链上 CTF 余额") {
+		t.Fatalf("unexpected activity after failed CTF check: %v", rec.writes())
 	}
 }
 

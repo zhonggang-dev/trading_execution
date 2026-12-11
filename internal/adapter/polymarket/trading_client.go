@@ -37,6 +37,8 @@ type TradingClientParams struct {
 	BuilderCode       string
 	Metadata          string
 	MinBuyNotional    domain.Decimal
+	// MaxBuyFeeRateBPS is the same fallback cap used by the reservation ledger.
+	MaxBuyFeeRateBPS domain.Decimal
 	// FeeScheduleTTL bounds how long a cached /clob-markets fee schedule is
 	// trusted before it is re-read. Polymarket can enable or change fees on a
 	// market, so a reservation must not rely on a schedule cached forever.
@@ -71,13 +73,14 @@ type TradingClient struct {
 	recorded    RecordedFillReader
 	now         func() time.Time
 
-	versionMu      sync.Mutex
-	versionChecked bool
-	clockMu        sync.RWMutex
-	clockOffset    time.Duration
-	feeScheduleMu  sync.RWMutex
-	feeSchedules   map[string]cachedFeeSchedule
-	feeScheduleTTL time.Duration
+	versionMu        sync.Mutex
+	versionChecked   bool
+	clockMu          sync.RWMutex
+	clockOffset      time.Duration
+	feeScheduleMu    sync.RWMutex
+	feeSchedules     map[string]cachedFeeSchedule
+	feeScheduleTTL   time.Duration
+	maxBuyFeeRateBPS domain.Decimal
 }
 
 type cachedFeeSchedule struct {
@@ -373,6 +376,12 @@ func NewTradingClient(params TradingClientParams) (*TradingClient, error) {
 	if sign, err := params.MinBuyNotional.Sign(); err != nil || sign <= 0 {
 		return nil, fmt.Errorf("Polymarket minimum BUY notional must be positive")
 	}
+	if params.MaxBuyFeeRateBPS.IsEmpty() {
+		params.MaxBuyFeeRateBPS = "10000"
+	}
+	if sign, err := params.MaxBuyFeeRateBPS.Sign(); err != nil || sign < 0 {
+		return nil, fmt.Errorf("Polymarket maximum BUY fee rate must be non-negative")
+	}
 	if params.Now == nil {
 		params.Now = time.Now
 	}
@@ -396,16 +405,17 @@ func NewTradingClient(params TradingClientParams) (*TradingClient, error) {
 		return nil, fmt.Errorf("Polymarket emulated IOC GTD lifetime must be between %s and %s", MinIOCOrderLifetime, MaxIOCOrderLifetime)
 	}
 	client := &TradingClient{
-		baseURL:        baseURL,
-		httpClient:     params.HTTPClient,
-		credentials:    params.Credentials,
-		timeout:        params.RequestTimeout,
-		limiter:        limiter,
-		feeEvidence:    params.FeeEvidence,
-		recorded:       params.RecordedFills,
-		now:            params.Now,
-		feeSchedules:   make(map[string]cachedFeeSchedule),
-		feeScheduleTTL: params.FeeScheduleTTL,
+		baseURL:          baseURL,
+		httpClient:       params.HTTPClient,
+		credentials:      params.Credentials,
+		timeout:          params.RequestTimeout,
+		limiter:          limiter,
+		feeEvidence:      params.FeeEvidence,
+		recorded:         params.RecordedFills,
+		now:              params.Now,
+		feeSchedules:     make(map[string]cachedFeeSchedule),
+		feeScheduleTTL:   params.FeeScheduleTTL,
+		maxBuyFeeRateBPS: params.MaxBuyFeeRateBPS,
 		builder: orderBuilder{
 			chainID:        polygonChainID,
 			builderCode:    params.BuilderCode,
@@ -490,6 +500,11 @@ func (client *TradingClient) PreparePlace(ctx context.Context, order domain.Orde
 	payload, expectedOrderID, err := client.builder.build(ctx, order, account)
 	if err != nil {
 		return nil, err
+	}
+	if order.MarketValidation.PolymarketVersion == domain.PolymarketVersionV2 && order.Intent.Side == domain.SideBuy {
+		if err := client.checkExchangeV3Buy(ctx, order, payload.Order); err != nil {
+			return nil, err
+		}
 	}
 	venueExpiresAt, _, err := payloadVenueExpiry(payload)
 	if err != nil {
@@ -1064,11 +1079,11 @@ func (client *TradingClient) UpdateBalanceAllowance(
 }
 
 func balanceAllowanceQuery(account TradingAccount, assetType BalanceAssetType, tokenID string) (url.Values, error) {
-	if assetType != BalanceAssetCollateral && assetType != BalanceAssetConditional {
-		return nil, newInvalidError("CLOB_ASSET_TYPE_INVALID", "asset type must be COLLATERAL or CONDITIONAL")
+	if assetType != BalanceAssetCollateral && assetType != BalanceAssetConditional && assetType != BalanceAssetConditionalV2 {
+		return nil, newInvalidError("CLOB_ASSET_TYPE_INVALID", "asset type must be COLLATERAL, CONDITIONAL or CONDITIONAL-V2")
 	}
 	tokenID = strings.TrimSpace(tokenID)
-	if assetType == BalanceAssetConditional && tokenID == "" {
+	if assetType != BalanceAssetCollateral && tokenID == "" {
 		return nil, newInvalidError("CLOB_TOKEN_ID_REQUIRED", "conditional balance allowance requires token id")
 	}
 	query := url.Values{
@@ -1693,9 +1708,9 @@ func (client *TradingClient) attachFillFeeEvidence(
 	if transactionHash == "" {
 		return domain.Fill{}, fmt.Errorf("confirmed CLOB trade omitted transaction hash")
 	}
-	exchange := polygonExchangeV2
-	if order.MarketValidation.NegRisk {
-		exchange = polygonNegRiskExchangeV2
+	exchange, err := ExchangeForMarket(*order.MarketValidation)
+	if err != nil {
+		return domain.Fill{}, fmt.Errorf("resolve exchange for settlement evidence: %w", err)
 	}
 	builderCode := normalizeBytes32(client.builder.builderCode)
 	if builderCode == "" {

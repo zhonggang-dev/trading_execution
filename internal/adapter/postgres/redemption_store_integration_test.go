@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/UniPat-AI/trading_execution/internal/adapter/evmrpc"
 	"github.com/UniPat-AI/trading_execution/internal/domain"
 	"github.com/UniPat-AI/trading_execution/internal/port"
 	_ "github.com/jackc/pgx/v5/stdlib"
@@ -325,6 +326,75 @@ func insertRedemptionInStatus(t *testing.T, database *sql.DB, accountID, wallet,
 	return domain.Redemption{
 		ExecutionAccountID: accountID, ConditionID: condition, WalletAddress: wallet,
 		Status: domain.RedemptionStatus(status),
+	}
+}
+
+func TestRedemptionStoreIsolatesPositionManagerLotsPostgresIntegration(t *testing.T) {
+	db := redemptionIntegrationDatabase(t)
+	ctx := context.Background()
+	condition := "0x" + strings.Repeat("da", 32)
+	now := time.Now().UTC()
+	for _, existing := range []string{"", "READY", "REDEEM_SUBMITTED"} {
+		account := "position-manager-" + existing
+		wallet := insertRedemptionIntegrationAccount(t, db, account)
+		token := "123"
+		insertOpenLotFixtureNamed(t, db, account, token, "lot-"+account, "2")
+		orderHash := fmt.Sprintf("0x%x", sha256.Sum256([]byte("order-"+account)))
+		txHash := fmt.Sprintf("0x%x", sha256.Sum256([]byte("tx-"+account)))
+		proof := polygonSettlementEvidenceJSON(t, 100, 1, orderHash, txHash, token, "1000000", "2000000")
+		if _, err := db.Exec(`
+			UPDATE execution_fills
+			SET condition_id=$2, fee_source='POLYGON_V2_ORDER_FILLED', venue_order_id=$3,
+			    transaction_hash=$4, settlement_evidence=jsonb_set($5::jsonb,'{exchange_address}',to_jsonb($6::text))
+			WHERE execution_account_id=$1`, account, condition, orderHash, txHash, proof, evmrpc.PolygonExchangeV3Address); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`UPDATE position_lots SET status='SETTLED_PENDING_REDEEM', condition_id=$2
+			WHERE execution_account_id=$1`, account, condition); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec(`
+			INSERT INTO execution_positions (
+				execution_account_id, market_id, condition_id, token_id, outcome_index, outcome_name,
+				total_shares, available_shares, reserved_shares, cost_basis, average_cost_price,
+				lifecycle_status, settlement_price, settlement_source, settled_at
+			) VALUES ($1,'market-1',$2,$3,0,'Yes',2,2,0,1,0.5,'SETTLED_PENDING_REDEEM',1,'data-api:test',$4)`,
+			account, condition, token, now); err != nil {
+			t.Fatal(err)
+		}
+		store, err := NewRedemptionStore(db, []string{account})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if existing != "" {
+			row := insertRedemptionInStatus(t, db, account, wallet, "da", existing)
+			if existing == "READY" {
+				for _, kind := range []domain.RedemptionSubmissionKind{domain.RedemptionSubmissionApproval, domain.RedemptionSubmissionRedeem} {
+					err := store.BeginRedemptionSubmission(ctx, row, kind, now)
+					if err == nil || !strings.Contains(err.Error(), "PositionManager") {
+						t.Fatalf("unexpected %s preflight result: %v", kind, err)
+					}
+				}
+			}
+		}
+		if err := store.SyncPendingRedemptions(ctx); err != nil {
+			t.Fatal(err)
+		}
+		var status, reason, ref string
+		var attempts int
+		if err := db.QueryRow(`SELECT status, last_error, attempts, submission_reference FROM polymarket_redemptions
+			WHERE execution_account_id=$1 AND condition_id=$2`, account, condition).Scan(&status, &reason, &attempts, &ref); err != nil {
+			t.Fatal(err)
+		}
+		if existing == "REDEEM_SUBMITTED" {
+			if status != existing || ref != "relayer-1" {
+				t.Fatal("sync replaced an in-flight redemption")
+			}
+		} else if status != "MANUAL_REVIEW" || !strings.Contains(reason, "PositionManager") || attempts != 0 {
+			t.Fatalf("unexpected redemption %s: %s %q, attempts %d", existing, status, reason, attempts)
+		}
+		assertAccount(t, db, account, "100", "100", "0")
+		assertPosition(t, db, account, token, "2", "2", "0")
 	}
 }
 

@@ -190,21 +190,24 @@ func (r *runner) buildPlan(ctx context.Context) (*flattenPlan, error) {
 }
 
 func (r *runner) planSellRow(ctx context.Context, current *row) {
-	shares, ok := decimalToRat(current.Pos.Shares)
+	_, ok := decimalToRat(current.Pos.Shares)
 	if !ok {
 		current.skip("Data API 份额 %q 无法解析", current.Pos.Shares)
 		return
 	}
-	if balance, err := r.chain.CTFBalance(ctx, r.wallet, current.Pos.TokenID); err != nil {
-		current.Notes = append(current.Notes, fmt.Sprintf("链上余额读取失败（%v），按 Data API 份额计划", err))
-	} else {
-		current.ChainShares = balance
-		if balance.Sign() == 0 {
-			current.skip("链上 CTF 余额为 0（可能不是 CTF 仓位或已清），不处理")
-			return
-		}
-		shares = baseUnitsRat(balance)
+	// This command only authorizes legacy CTF operators. A Data API row alone
+	// cannot prove the token belongs to the CTF contract.
+	balance, err := r.chain.CTFBalance(ctx, r.wallet, current.Pos.TokenID)
+	if err != nil {
+		current.skip("无法确认链上 CTF 余额（%v）", err)
+		return
 	}
+	current.ChainShares = balance
+	if balance.Sign() == 0 {
+		current.skip("链上 CTF 余额为 0（可能不是 CTF 仓位或已清），不处理")
+		return
+	}
+	shares := baseUnitsRat(balance)
 	tick, err := r.clob.GetTickSize(ctx, current.Pos.TokenID)
 	if err != nil {
 		current.skip("读取 tick_size 失败：%v", err)
@@ -525,7 +528,8 @@ func (r *runner) executeSell(ctx context.Context, index int, current *row, block
 			Price: current.Sell.Price, Size: current.Sell.Size, TimeInForce: domain.TimeInForceFAK,
 		},
 		MarketValidation: &domain.MarketValidation{
-			Mode: "EOA_FLATTEN", ValidatedAt: r.now().UTC(), TokenID: current.Pos.TokenID,
+			PolymarketVersion: domain.PolymarketVersionV1,
+			Mode:              "EOA_FLATTEN", ValidatedAt: r.now().UTC(), TokenID: current.Pos.TokenID,
 			NegRisk: current.SellNegRisk, TickSize: current.TickSize, MinOrderSize: current.MinOrderSize,
 			WorstPrice: current.Sell.Price,
 		},

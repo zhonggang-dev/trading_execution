@@ -9,7 +9,7 @@
 - 余额比较：`账本 total_balance（本轮入账之后）+ 已知流水偏移 = 快照区块链上余额`。
   - 奖励（`CHAIN_CASH_REWARD_SENDERS`）与自有充值（`CHAIN_CASH_DEPOSIT_SOURCES`）达到确认深度后自动入账，总余额与可用余额同时增加。
   - 交易所结算（`TRADE`）与本账户赎回铸币（`REDEMPTION`）只分类不入账。
-    `TRADE` 包括两种形态：对手方是 V2 交易所合约；或所在交易里有两个 V2 交易所之一发出、maker/taker 为本钱包的 `OrderFilled`
+    普通 CTFExchangeV2、负风险 CTFExchangeV2 和 ExchangeV3 共用同一份交易所名单。对手方是其中任一合约，或同一交易中由其发出且 maker/taker 为本钱包的 `OrderFilled`，均归为 `TRADE`
     （点对点结算：钱直接付给对手方 maker 与手续费合约 `0x115f48dc2a731aa16251c6d6e1befc42f92accc9`，SELL 款直接由对手方付来）。
     真实历史里约一半的成交是点对点结算，所以每段区块除转账外还要额外查两次 `OrderFilled`。
   - 来源不明的转入：`UNATTRIBUTED_CASH_IN`，`OBSERVED_ONLY`，不拦单，永不自动关闭。

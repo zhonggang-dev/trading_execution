@@ -206,13 +206,14 @@ func buildLiveRuntime(params buildLiveRuntimeParams) (*liveRuntime, error) {
 		return nil, err
 	}
 	tradingClient, err := polymarket.NewTradingClient(polymarket.TradingClientParams{
-		BaseURL:        cfg.Polymarket.CLOBURL,
-		HTTPClient:     clobHTTP,
-		Credentials:    provider,
-		FeeEvidence:    feeEvidence,
-		RequestTimeout: cfg.Polymarket.RequestTimeout,
-		FeeScheduleTTL: cfg.Polymarket.FeeScheduleTTL,
-		RecordedFills:  fillLedger,
+		BaseURL:          cfg.Polymarket.CLOBURL,
+		HTTPClient:       clobHTTP,
+		Credentials:      provider,
+		FeeEvidence:      feeEvidence,
+		RequestTimeout:   cfg.Polymarket.RequestTimeout,
+		FeeScheduleTTL:   cfg.Polymarket.FeeScheduleTTL,
+		MaxBuyFeeRateBPS: cfg.Polymarket.MaxBuyFeeRateBPS,
+		RecordedFills:    fillLedger,
 		// Zero keeps the adapter defaults (8/s, burst 4).
 		RequestsPerSecond: float64(cfg.Polymarket.RequestsPerSecond),
 		Burst:             cfg.Polymarket.Burst,
@@ -1016,8 +1017,8 @@ func composeChainCashLedger(cfg config.Config, database *sql.DB, accountIDs []st
 		}
 	}
 	// The same exchange set identifies trade settlement by counterparty and by
-	// the wallet OrderFilled logs of peer-to-peer V2 settlements.
-	chainCashExchanges := []string{evmrpc.PolygonCTFExchangeV2Address, evmrpc.PolygonNegRiskCTFExchangeV2Address}
+	// the wallet OrderFilled logs of peer-to-peer settlements.
+	chainCashExchanges := evmrpc.PolygonExchangeAddresses()
 	logs, err := evmrpc.NewERC20TransferLogReader(evmrpc.ERC20TransferLogParams{
 		RPCURL: cfg.Polymarket.PolygonRPCURL, TokenAddress: polymarket.PUSDAddress, Decimals: 6,
 		ExchangeAddresses: chainCashExchanges,

@@ -14,7 +14,7 @@
 
 `StaticCredentialProvider` 适用于由进程外 secrets 系统注入后的账户对象。代码不把私钥、API secret、签名或完整签名请求写入订单日志；attempt 只保存非敏感 SHA-256 fingerprint。
 
-确认成交的真实现金只认 Polygon V2 Exchange `OrderFilled` 日志中的整数
+确认成交的真实现金以订单对应的 Polygon CTFExchangeV2 或 ExchangeV3 的 `OrderFilled` 日志为准。读取整数
 `makerAmountFilled/takerAmountFilled/fee`，并把 chain、exchange、transaction、block、log index、
 order hash 和确认数作为不可变证据持久化。`/data/trades.fee_rate_bps` 只是上游费率元数据，
 `maker_orders[].fee_rate_bps` 也不是 builder fee，二者都不能冒充实际扣款。当前默认 zero builder
@@ -27,14 +27,14 @@ Deposit Wallet，底层 EOA 只签外层摘要，不能把它误当普通 EIP-71
 
 ## 签名和请求
 
-适配器只连接 CLOB protocol V2，并在首次下单前检查 `/version == 2`。订单 EIP-712 domain 为：
+首次下单前检查 CLOB API 的 `/version == 2`。订单使用 Polygon 上的 EIP-712 域
+`Polymarket CTF Exchange`，`chainId=137`。交易所地址和域版本由每笔订单在市场校验时读取的 Gamma
+`version` 决定，并随 `market_validation.polymarket_version` 持久化。
 
-```text
-name              = Polymarket CTF Exchange
-version           = 2
-chainId           = 137
-verifyingContract = standard V2 exchange 或 neg-risk V2 exchange
-```
+- `v1` 根据结果索引选择 `clobTokenIds`，签名域版本为 `2`。普通市场使用 StandardExchangeV2，负风险市场使用 NegRiskExchangeV2。卖单以 `CONDITIONAL` 核对资产和对应交易所授权。
+- `v2` 根据结果索引选择 `positionIds`，普通和负风险市场都使用 ExchangeV3（`0xe3333700cA9d93003F00f0F71f8515005F6c00Aa`）及域版本 `3`。买单准备时核对 `COLLATERAL` 余额和 ExchangeV3 的 pUSD 额度，需覆盖订单金额和手续费上界。卖单以 `CONDITIONAL-V2` 核对 PositionManager 份额和 ExchangeV3 操作权限。
+
+新订单遇到缺失或未知版本、交易 ID 与权威结果映射不符时拒绝签名。历史订单的校验记录中若没有版本，按原有的 CTFExchangeV2 核对成交证据。独立的 `eoaflatten` 命令仅用于旧 CTF 仓位，须先确认链上 CTF 余额为正。
 
 签名结构包含 `salt/maker/signer/tokenId/makerAmount/takerAmount/side/signatureType/timestamp/metadata/builder`。`expiration` 只进入提交 JSON，不进入 V2 typed data。
 
@@ -154,6 +154,7 @@ CLOB 的 `MATCHED/size_matched` 只用于订单观察。资金、仓位和订单
 
 官方对照：
 
+- <https://docs.polymarket.com/migrate/polymarket-v2/api-integrations>
 - <https://docs.polymarket.com/api-reference/authentication>
 - <https://docs.polymarket.com/trading/orders/create>
 - <https://docs.polymarket.com/trading/orders/overview>

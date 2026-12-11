@@ -128,7 +128,7 @@ func run(args []string, stdout io.Writer) error {
 
 	cash, err := evmrpc.NewERC20TransferLogReader(evmrpc.ERC20TransferLogParams{
 		RPCURL: rpcURL, TokenAddress: polymarket.PUSDAddress,
-		ExchangeAddresses: []string{evmrpc.PolygonCTFExchangeV2Address, evmrpc.PolygonNegRiskCTFExchangeV2Address},
+		ExchangeAddresses: evmrpc.PolygonExchangeAddresses(),
 		Decimals:          6, RequestTimeout: *timeout,
 	})
 	if err != nil {

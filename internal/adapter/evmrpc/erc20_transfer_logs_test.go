@@ -102,9 +102,10 @@ func (fake *fakeTransferRPC) handler(t *testing.T) http.HandlerFunc {
 				}
 			case len(filter.Topics) > 0 && filter.Topics[0] == orderFilledV2Topic:
 				var addresses []string
-				if err := json.Unmarshal(filter.Address, &addresses); err != nil || len(addresses) != 2 ||
-					addresses[0] != PolygonCTFExchangeV2Address || addresses[1] != PolygonNegRiskCTFExchangeV2Address {
-					t.Errorf("OrderFilled query must target both V2 exchanges: %s", filter.Address)
+				if err := json.Unmarshal(filter.Address, &addresses); err != nil || len(addresses) != 3 ||
+					addresses[0] != PolygonCTFExchangeV2Address || addresses[1] != PolygonNegRiskCTFExchangeV2Address ||
+					addresses[2] != PolygonExchangeV3Address {
+					t.Errorf("OrderFilled query must target all exchanges: %s", filter.Address)
 				}
 				switch {
 				case len(filter.Topics) == 3 && filter.Topics[1] == nil && filter.Topics[2] == walletTopic:
@@ -166,7 +167,7 @@ func orderFilledLog(exchange string, block, txLogIndex, logIndex uint64, maker, 
 	}
 }
 
-var transferTestExchanges = []string{PolygonCTFExchangeV2Address, strings.ToUpper(PolygonNegRiskCTFExchangeV2Address[:2]) + PolygonNegRiskCTFExchangeV2Address[2:]}
+var transferTestExchanges = []string{PolygonCTFExchangeV2Address, strings.ToUpper(PolygonNegRiskCTFExchangeV2Address[:2]) + PolygonNegRiskCTFExchangeV2Address[2:], PolygonExchangeV3Address}
 
 func newTransferTestReader(t *testing.T, fake *fakeTransferRPC, chunk uint64) *ERC20TransferLogReader {
 	t.Helper()
@@ -385,7 +386,7 @@ func TestERC20TransferLogReaderRequireBlock(t *testing.T) {
 }
 
 func TestERC20TransferLogReaderReturnsWalletOrderFilledEvidence(t *testing.T) {
-	// A peer-to-peer V2 settlement: the wallet pays a maker directly, and the
+	// A peer-to-peer settlement: the wallet pays a maker directly, and the
 	// exchange emits OrderFilled naming the wallet (as maker in one log and
 	// as taker in another). A self-matched fill is returned by both queries
 	// and kept once.
@@ -395,7 +396,7 @@ func TestERC20TransferLogReaderReturnsWalletOrderFilledEvidence(t *testing.T) {
 			return []map[string]any{transferLog(12, 1, transferTestWallet, transferTestOther, 4_807_640)}
 		case queryFillMaker:
 			return []map[string]any{
-				orderFilledLog(PolygonCTFExchangeV2Address, 12, 1, 2, transferTestWallet, transferTestOther),
+				orderFilledLog(PolygonExchangeV3Address, 12, 1, 2, transferTestWallet, transferTestOther),
 				orderFilledLog(PolygonNegRiskCTFExchangeV2Address, 15, 0, 9, transferTestWallet, transferTestWallet),
 			}
 		case queryFillTaker:
@@ -415,7 +416,7 @@ func TestERC20TransferLogReaderReturnsWalletOrderFilledEvidence(t *testing.T) {
 		t.Fatalf("logs = %#v", logs)
 	}
 	maker, taker, self := logs.Fills[0], logs.Fills[1], logs.Fills[2]
-	if maker.TransactionHash != logs.Transfers[0].TransactionHash || maker.Exchange != PolygonCTFExchangeV2Address ||
+	if maker.TransactionHash != logs.Transfers[0].TransactionHash || maker.Exchange != PolygonExchangeV3Address ||
 		maker.Maker != transferTestWallet || maker.Taker != transferTestOther || maker.BlockHash != logs.Transfers[0].BlockHash {
 		t.Fatalf("maker fill = %#v", maker)
 	}

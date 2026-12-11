@@ -52,7 +52,7 @@ func TestFindByConditionMapsAuthoritativeOpenMarket(t *testing.T) {
 	if err != nil || !found {
 		t.Fatalf("FindByCondition() found=%v error=%v", found, err)
 	}
-	if market.MarketID != "559651" || market.ConditionID != requestedConditionID || !market.Active || market.Closed ||
+	if market.MarketID != "559651" || market.ConditionID != requestedConditionID || market.PolymarketVersion != "v1" || !market.Active || market.Closed ||
 		market.Resolved || market.Paused || !market.AcceptingOrders || market.NegRisk || market.TickSize != "0.001" {
 		t.Fatalf("market state = %#v", market)
 	}
@@ -66,6 +66,36 @@ func TestFindByConditionMapsAuthoritativeOpenMarket(t *testing.T) {
 	}
 	if seen["false"] != 1 || seen["true"] != 1 {
 		t.Fatalf("closed partitions seen = %v", seen)
+	}
+}
+
+func TestProtocolV2UsesPositionIDsAndResolutionStatus(t *testing.T) {
+	raw := validGammaMarket()
+	raw["version"] = "v2"
+	raw["positionIds"] = []string{"90071992547409936", "90071992547409937"}
+	raw["resolutionStatus"] = "resolved"
+	raw["closed"] = true
+	raw["acceptingOrders"] = false
+	raw["closedTime"] = "2026-12-02T00:00:00Z"
+	raw["negRisk"] = true
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("closed") == "true" {
+			writeJSON(t, w, []any{raw})
+			return
+		}
+		writeJSON(t, w, []any{})
+	}))
+	defer server.Close()
+	client, err := New(Params{BaseURL: server.URL, Now: func() time.Time {
+		return time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC)
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	market, found, err := client.FindByCondition(t.Context(), testConditionID)
+	if err != nil || !found || market.PolymarketVersion != "v2" || !market.Resolved || !market.NegRisk ||
+		market.Outcomes[0].TokenID != "90071992547409936" || market.Outcomes[1].TokenID != "90071992547409937" {
+		t.Fatalf("Gamma V2 market = %+v, found=%v error=%v", market, found, err)
 	}
 }
 
@@ -173,6 +203,12 @@ func TestFindByConditionRejectsMissingOrInvalidTrustedFields(t *testing.T) {
 		wantError string
 	}{
 		{name: "missing active", mutate: func(value map[string]any) { delete(value, "active") }, wantError: "missing required state fields"},
+		{name: "missing version", mutate: func(value map[string]any) { delete(value, "version") }, wantError: "missing or unsupported version"},
+		{name: "unknown version", mutate: func(value map[string]any) { value["version"] = "v3" }, wantError: "missing or unsupported version"},
+		{name: "v2 missing positions even with clob tokens", mutate: func(value map[string]any) { value["version"] = "v2" }, wantError: "requires exactly two"},
+		{name: "v2 duplicate positions", mutate: func(value map[string]any) {
+			value["version"], value["positionIds"] = "v2", []string{"10", "10"}
+		}, wantError: "duplicated"},
 		{name: "missing accepting orders", mutate: func(value map[string]any) { delete(value, "acceptingOrders") }, wantError: "missing required state fields"},
 		{name: "missing order book flag", mutate: func(value map[string]any) { delete(value, "enableOrderBook") }, wantError: "missing required state fields"},
 		{name: "missing neg risk", mutate: func(value map[string]any) { delete(value, "negRisk") }, wantError: "missing required state fields"},
@@ -250,7 +286,7 @@ func TestNewAndFindByConditionRejectInvalidInput(t *testing.T) {
 
 func validGammaMarket() map[string]any {
 	return map[string]any{
-		"id": "559651", "conditionId": testConditionID,
+		"id": "559651", "conditionId": testConditionID, "version": "v1",
 		"active": true, "closed": false, "acceptingOrders": true,
 		"enableOrderBook": true, "negRisk": false,
 		"orderPriceMinTickSize": 0.001,
