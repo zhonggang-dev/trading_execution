@@ -144,7 +144,7 @@ func TestRunGivesEachAccountItsOwnPredictionRun(t *testing.T) {
 		}
 	}
 	for _, run := range result.Runs {
-		if run.Error != nil || !run.EntrySubmissionEnabled || run.LeaderGated != 0 {
+		if run.Error != nil || !run.EntrySubmissionEnabled {
 			t.Fatalf("run %s = %#v", run.Context.ExecutionAccountID, run)
 		}
 	}
@@ -166,10 +166,8 @@ func TestRunNeverSubstitutesAnotherPredictionRun(t *testing.T) {
 	if got := predictionIDs(requests["main"]); got != legacy.PredictionID {
 		t.Fatalf("main predictions = %s, want the legacy run-1 record", got)
 	}
-	// wallet-2 follows main; main has not predicted sandbox-2, so wallet-2's
-	// run-2 prediction is held, never replaced by main's run 1.
-	if got := predictionIDs(requests["wallet-2"]); got != "" {
-		t.Fatalf("wallet-2 predictions = %s, want none", got)
+	if got := predictionIDs(requests["wallet-2"]); got != second.PredictionID {
+		t.Fatalf("wallet-2 got %s, want its own run even without run 1", got)
 	}
 	if got := predictionIDs(requests["wallet-4"]); got != "" {
 		t.Fatalf("wallet-4 predictions = %s, want none: run 3 is missing", got)
@@ -177,103 +175,39 @@ func TestRunNeverSubstitutesAnotherPredictionRun(t *testing.T) {
 	for _, run := range result.Runs {
 		switch run.Context.ExecutionAccountID {
 		case "wallet-4":
-			if run.LeaderGated != 0 || run.EntryBlockReason != domain.StrategyEntryBlockIncompleteModelCoverage {
+			if run.EntryBlockReason != domain.StrategyEntryBlockIncompleteModelCoverage {
 				t.Fatalf("wallet-4 run = %#v, want coverage-blocked without a substitute", run)
 			}
 		case "wallet-2":
-			if run.LeaderGated != 1 {
-				t.Fatalf("wallet-2 run = %#v, want its run-2 prediction held by the leader gate", run)
-			}
-			// Waiting for the leader is not a coverage incident: the model did
-			// deliver, so entries stay enabled with no block reason.
 			if !run.EntrySubmissionEnabled || run.EntryBlockReason != "" {
-				t.Fatalf("wallet-2 run = %#v, want entries enabled while only the leader gate holds", run)
+				t.Fatalf("wallet-2 run = %#v, want its own run enabled", run)
 			}
 		}
 	}
 }
 
-// TestRunLeaderGateHoldsFollowerUntilLeaderArrives: a follower's prediction is
-// released in the same cycle as the leader's prediction of that Sandbox and is
-// held (neither sent nor captured) while the leader's has not arrived.
-func TestRunLeaderGateHoldsFollowerUntilLeaderArrives(t *testing.T) {
-	fixture := newQueueFixture([]domain.StrategyExecutionBinding{
-		brierBinding("main", "v4.1 flash", 1),
-		brierBinding("wallet-1", "qwen3.8-27b", 1),
-	}, []domain.Prediction{
-		queuePrediction("v4.1 flash", 1, "sandbox-1", 1, 0.6),
-		queuePrediction("qwen3.8-27b", 1, "sandbox-1", 1, 0.55),
-		queuePrediction("qwen3.8-27b", 1, "sandbox-2", 2, 0.65),
-	}, 1, 2)
-	result := fixture.run(t)
-	requests := requestsByAccount(fixture.strategy)
-	if got := predictionIDs(requests["wallet-1"]); got != "pred-qwen3.8-27b-1-sandbox-1" {
-		t.Fatalf("wallet-1 predictions = %s, want only sandbox-1", got)
-	}
-	if run := runFor(t, result, "wallet-1"); run.LeaderGated != 1 || run.PredictionCount != 1 || !run.EntrySubmissionEnabled {
-		t.Fatalf("wallet-1 run = %#v", run)
-	}
-	if run := runFor(t, result, "main"); run.LeaderGated != 0 {
-		t.Fatalf("leader run = %#v, a leader is never gated", run)
-	}
-	for _, batch := range fixture.snapshots.batches {
-		for _, snapshot := range batch.Snapshots {
-			if batch.ExecutionAccountID == "wallet-1" && snapshot.MarketID == "market-2" {
-				t.Fatal("a held prediction's books were captured")
-			}
-		}
-	}
-	// The leader's prediction of sandbox-2 arrives: released in that cycle.
-	arrived := newQueueFixture(fixture.params.Bindings, []domain.Prediction{
-		queuePrediction("v4.1 flash", 1, "sandbox-1", 1, 0.6),
-		queuePrediction("v4.1 flash", 1, "sandbox-2", 2, 0.6),
-		queuePrediction("qwen3.8-27b", 1, "sandbox-1", 1, 0.55),
-		queuePrediction("qwen3.8-27b", 1, "sandbox-2", 2, 0.65),
-	}, 1, 2)
-	result = arrived.run(t)
-	if got := predictionIDs(requestsByAccount(arrived.strategy)["wallet-1"]); got != "pred-qwen3.8-27b-1-sandbox-1,pred-qwen3.8-27b-1-sandbox-2" {
-		t.Fatalf("wallet-1 predictions = %s, want both Sandboxes", got)
-	}
-	if run := runFor(t, result, "wallet-1"); run.LeaderGated != 0 {
-		t.Fatalf("wallet-1 run = %#v", run)
-	}
-}
-
-// TestRunLeaderGateUsesSellOnlyOrPausedLeader: whether the leader may buy, or
-// is sent to the strategy at all, does not matter; its prediction still gates
-// the followers, even when no buying account uses the leader's model.
-func TestRunLeaderGateUsesSellOnlyOrPausedLeader(t *testing.T) {
-	for name, configure := range map[string]func(*Params){
-		"sell-only leader": func(params *Params) { params.EntryDisabledAccounts = []string{"main"} },
-		"paused leader": func(params *Params) {
-			params.EntryDisabledAccounts = []string{"main"}
-			params.StrategyDisabledAccounts = []string{"main"}
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
+func TestRunSandboxAccountsDoNotWaitForOtherModels(t *testing.T) {
+	for _, mode := range []string{"active", "sell-only", "paused"} {
+		t.Run(mode, func(t *testing.T) {
+			pm := queuePrediction("qwen3.8-27b", 1, "sandbox-2", 2, .65)
 			fixture := newQueueFixture([]domain.StrategyExecutionBinding{
-				brierBinding("main", "v4.1 flash", 1),
-				brierBinding("wallet-1", "qwen3.8-27b", 1),
-			}, []domain.Prediction{
-				queuePrediction("v4.1 flash", 1, "sandbox-1", 1, 0.6),
-				queuePrediction("qwen3.8-27b", 1, "sandbox-1", 1, 0.55),
-				queuePrediction("qwen3.8-27b", 1, "sandbox-2", 2, 0.65),
-			}, 1, 2)
-			configure(&fixture.params)
-			result := fixture.run(t)
-			if got := predictionIDs(requestsByAccount(fixture.strategy)["wallet-1"]); got != "pred-qwen3.8-27b-1-sandbox-1" {
-				t.Fatalf("wallet-1 predictions = %s, want only the Sandbox the leader predicted", got)
+				brierBinding("wallet-8", flashModel, 1), brierBinding("wallet-9", "qwen3.8-27b", 1),
+			}, []domain.Prediction{queuePrediction(flashModel, 1, "sandbox-1", 1, .6), pm}, 1, 2)
+			if mode != "active" {
+				fixture.params.EntryDisabledAccounts = []string{"wallet-8"}
 			}
-			if run := runFor(t, result, "wallet-1"); run.LeaderGated != 1 {
-				t.Fatalf("wallet-1 run = %#v", run)
+			if mode == "paused" {
+				fixture.params.StrategyDisabledAccounts = []string{"wallet-8"}
+			}
+			run := runFor(t, fixture.run(t), "wallet-9")
+			if run.Error != nil || !run.EntrySubmissionEnabled || predictionIDs(run.Request) != pm.PredictionID || len(run.Request.OrderBooks) != 2 {
+				t.Fatalf("missing independent Qwen input: %+v", run)
 			}
 		})
 	}
 }
 
-// TestRunLeaderGateOnlyWaitsForTheGroupLeader: followers do not wait for each
-// other, and another strategy group has its own leader.
-func TestRunLeaderGateOnlyWaitsForTheGroupLeader(t *testing.T) {
+func TestRunKeepsVenueOrderWithoutPredictionDependencies(t *testing.T) {
 	bindings := []domain.StrategyExecutionBinding{
 		brierBinding("main", "v4.1 flash", 1),
 		{PredictionModelID: "v4.1 flash", ModelID: "v4.1 flash", StrategyID: domain.StrategyIDMultfactorV2, ExecutionAccountID: "wallet-7"},
@@ -282,14 +216,11 @@ func TestRunLeaderGateOnlyWaitsForTheGroupLeader(t *testing.T) {
 		{PredictionModelID: "qwen3.8-27b", ModelID: "qwen3.8-27b", StrategyID: domain.StrategyIDMultfactorV2, ExecutionAccountID: "wallet-6"},
 	}
 	fixture := newQueueFixture(bindings, []domain.Prediction{
-		// main predicted both Sandboxes; wallet-1 (an earlier follower) only
-		// sandbox-2. wallet-2 still gets sandbox-1.
-		queuePrediction("v4.1 flash", 1, "sandbox-1", 1, 0.6),
-		queuePrediction("v4.1 flash", 1, "sandbox-2", 2, 0.6),
+		// No run-1 Flash results for either strategy.
 		queuePrediction("qwen3.8-27b", 1, "sandbox-2", 2, 0.55),
 		queuePrediction("v4.1 flash", 2, "sandbox-1", 1, 0.62),
 	}, 1, 2)
-	result := fixture.run(t)
+	fixture.run(t)
 	requests := requestsByAccount(fixture.strategy)
 	if got := predictionIDs(requests["wallet-2"]); got != "pred-v4.1_flash-2-sandbox-1" {
 		t.Fatalf("wallet-2 predictions = %s, want sandbox-1 without waiting for wallet-1", got)
@@ -297,16 +228,8 @@ func TestRunLeaderGateOnlyWaitsForTheGroupLeader(t *testing.T) {
 	if got := predictionIDs(requests["wallet-1"]); got != "pred-qwen3.8-27b-1-sandbox-2" {
 		t.Fatalf("wallet-1 predictions = %s", got)
 	}
-	// wallet-6 follows wallet-7 (multfactor_v2), which predicted both, so
-	// nothing is held even though wallet-6 has no prediction of its own for
-	// sandbox-1.
 	if got := predictionIDs(requests["wallet-6"]); got != "pred-qwen3.8-27b-1-sandbox-2" {
 		t.Fatalf("wallet-6 predictions = %s", got)
-	}
-	for _, run := range result.Runs {
-		if run.LeaderGated != 0 {
-			t.Fatalf("run %s held %d predictions, want none", run.Context.ExecutionAccountID, run.LeaderGated)
-		}
 	}
 	// The PM lane ran in configuration order.
 	order := make([]string, 0, len(fixture.strategy.requests))
@@ -315,20 +238,6 @@ func TestRunLeaderGateOnlyWaitsForTheGroupLeader(t *testing.T) {
 	}
 	if got := strings.Join(order, ","); got != "main,wallet-7,wallet-1,wallet-2,wallet-6" {
 		t.Fatalf("execution order = %s, want the configuration order", got)
-	}
-}
-
-// TestRunLeaderGateWithoutGroupChangesNothing: a group of one account and
-// accounts with different strategies never gate anything.
-func TestRunLeaderGateWithoutGroupChangesNothing(t *testing.T) {
-	leaders := groupLeaders([]domain.StrategyExecutionBinding{
-		brierBinding("main", "v4.1 flash", 1),
-		{ModelID: "m", StrategyID: domain.StrategyIDMultfactorV2, ExecutionAccountID: "wallet-7"},
-		{ModelID: "m", StrategyID: "brier_mid_edge_once", ExecutionAccountID: "kalshi:main", MarketSource: domain.MarketSourceKalshi},
-		brierBinding("wallet-1", "qwen3.8-27b", 1),
-	})
-	if len(leaders) != 1 || leaders["wallet-1"].ExecutionAccountID != "main" {
-		t.Fatalf("leaders = %#v, want only wallet-1 following main (Kalshi is its own group)", leaders)
 	}
 }
 
@@ -354,7 +263,7 @@ func TestRunReplayReusesStoredBooks(t *testing.T) {
 
 // TestRunProductionTopologyWithoutRunsKeepsEveryPrediction: the current five
 // accounts without prediction_run, in the new configuration order, get every
-// prediction they got before (each leader predicted every Sandbox), and each
+// prediction they got before, and each
 // account captures only its own books.
 func TestRunProductionTopologyWithoutRunsKeepsEveryPrediction(t *testing.T) {
 	bindings := []domain.StrategyExecutionBinding{
@@ -384,7 +293,7 @@ func TestRunProductionTopologyWithoutRunsKeepsEveryPrediction(t *testing.T) {
 		}
 	}
 	for _, run := range result.Runs {
-		if run.Error != nil || run.LeaderGated != 0 || !run.EntrySubmissionEnabled {
+		if run.Error != nil || !run.EntrySubmissionEnabled {
 			t.Fatalf("run %s = %#v", run.Context.ExecutionAccountID, run)
 		}
 	}
@@ -456,43 +365,42 @@ func onlineRound() (domain.Prediction, domain.Prediction, domain.Prediction) {
 	return leader, astra, online
 }
 
-func TestRunCrossSourceLeaderRequiresOriginalGeneration(t *testing.T) {
+func TestRunDirectAccountsDoNotWaitForSandbox(t *testing.T) {
 	leader, astra, online := onlineRound()
 	for _, tc := range []struct {
 		name   string
-		change func(*domain.Prediction, *domain.Prediction)
+		change func(*domain.Prediction)
 	}{
-		{"other round even at identical time", func(l, f *domain.Prediction) { l.GenerationID++; l.PredictionAsOf = f.PredictionAsOf }},
-		{"missing leader evidence", func(l, f *domain.Prediction) { l.GenerationID = 0 }},
-		{"missing follower evidence", func(l, f *domain.Prediction) { f.GenerationID = 0 }},
-		{"wrong leader run", func(l, f *domain.Prediction) { l.PredictionRun = 2 }},
-		{"wrong leader channel", func(l, f *domain.Prediction) { l.SandboxID = "" }},
-		{"expired leader", func(l, f *domain.Prediction) { l.PredictionAsOf = runQueueDecisionAt.Add(-3*time.Hour - time.Second) }},
+		{"another round", func(p *domain.Prediction) { p.GenerationID++ }},
+		{"missing generation", func(p *domain.Prediction) { p.GenerationID = 0 }},
+		{"different run", func(p *domain.Prediction) { p.PredictionRun = 2 }},
+		{"expired sandbox", func(p *domain.Prediction) { p.PredictionAsOf = runQueueDecisionAt.Add(-4 * time.Hour) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			l, f := leader, astra
-			tc.change(&l, &f)
-			fixture := onlineQueue([]domain.Prediction{l, f})
-			result := fixture.run(t)
-			run := runFor(t, result, "wallet-2")
-			if run.LeaderGated != 1 || len(run.Request.Predictions) != 0 || len(run.Request.OrderBooks) != 0 || run.Error != nil {
-				t.Fatalf("missing/invalid leader leaked BUY inputs: %+v", run)
+			l := leader
+			tc.change(&l)
+			got := onlineQueue([]domain.Prediction{l, astra, online}).run(t)
+			for account, want := range map[string]domain.Prediction{"wallet-2": astra, "wallet-3": online} {
+				run := runFor(t, got, account)
+				if run.Error != nil || predictionIDs(run.Request) != want.PredictionID || len(run.Request.OrderBooks) != 2 {
+					t.Fatal(account, run)
+				}
 			}
 		})
 	}
-	t.Run("follower source and expiry", func(t *testing.T) {
+	t.Run("own source and expiry", func(t *testing.T) {
 		wrong := astra
 		wrong.SandboxID = "sandbox-1"
 		expired := online
 		expired.PredictionAsOf = runQueueDecisionAt.Add(-3*time.Hour - time.Second)
 		result := onlineQueue([]domain.Prediction{leader, wrong, expired}).run(t)
 		for _, account := range []string{"wallet-2", "wallet-3"} {
-			if run := runFor(t, result, account); run.LeaderGated != 0 || len(run.Request.Predictions) != 0 || run.EntrySubmissionEnabled {
+			if run := runFor(t, result, account); len(run.Request.Predictions) != 0 || run.EntrySubmissionEnabled {
 				t.Fatalf("%s used wrong source or stale result: %+v", account, run)
 			}
 		}
 	})
-	t.Run("followers independent and old leader still fresh", func(t *testing.T) {
+	t.Run("each account selects its latest fresh revision", func(t *testing.T) {
 		newer := leader
 		newer.GenerationID++
 		newer.PredictionID, newer.SandboxID = "newer", "sandbox-2"
@@ -501,66 +409,44 @@ func TestRunCrossSourceLeaderRequiresOriginalGeneration(t *testing.T) {
 		for account, follower := range map[string]domain.Prediction{"wallet-2": astra, "wallet-3": online} {
 			result := onlineQueue([]domain.Prediction{leader, newer, qwen, follower}).run(t)
 			for id, p := range map[string]domain.Prediction{"wallet-8": newer, "wallet-9": qwen, account: follower} {
-				if run := runFor(t, result, id); run.LeaderGated != 0 || predictionIDs(run.Request) != p.PredictionID {
+				if run := runFor(t, result, id); predictionIDs(run.Request) != p.PredictionID {
 					t.Fatalf("unexpected %s inputs: %+v", id, run)
 				}
 			}
 		}
 	})
-	t.Run("ambiguous round fails closed for cross source only", func(t *testing.T) {
-		other := leader
-		other.PredictionID, other.SandboxID = "other", "sandbox-other"
-		qwen := queuePrediction("qwen3.8-27b", 1, "sandbox-1", 1, .65)
-		result := onlineQueue([]domain.Prediction{leader, other, qwen, astra}).run(t)
-		if runFor(t, result, "wallet-2").LeaderGated != 1 || predictionIDs(runFor(t, result, "wallet-9").Request) != qwen.PredictionID {
-			t.Fatal("ambiguous round should hold only the cross-source follower")
+	t.Run("no other predictions required", func(t *testing.T) {
+		for account, p := range map[string]domain.Prediction{"wallet-2": astra, "wallet-3": online, "wallet-9": queuePrediction("qwen3.8-27b", 1, "sandbox-1", 1, .65)} {
+			f := onlineQueue([]domain.Prediction{p})
+			got := f.run(t)
+			if predictionIDs(runFor(t, got, account).Request) != p.PredictionID || len(runFor(t, got, "wallet-8").Request.Predictions) != 0 {
+				t.Fatal("channel or account crossed", account)
+			}
 		}
 	})
-	t.Run("waiting never hides old lots", func(t *testing.T) {
-		fixture := onlineQueue([]domain.Prediction{astra})
+	t.Run("no predictions still allows exits", func(t *testing.T) {
+		fixture := onlineQueue(nil)
 		fixture.params.Strategy = &exitStrategy{}
 		fixture.params.PositionSource = accountPositionSource{"wallet-2": {isolationLot("wallet-2", "old-lot", "market-1", "condition-1", "yes-1", 0)}}
 		run := runFor(t, fixture.run(t), "wallet-2")
-		if run.LeaderGated != 1 || len(run.Request.Predictions) != 0 || len(run.Request.Positions) != 1 || len(run.Request.OrderBooks) != 1 || len(run.Response.Exits) != 1 || run.OrderSubmissionEnabled {
-			t.Fatalf("waiting lost or submitted an exit: %+v", run)
+		if len(run.Request.Predictions) != 0 || len(run.Request.Positions) != 1 || len(run.Request.OrderBooks) != 1 || len(run.Response.Exits) != 1 || run.OrderSubmissionEnabled {
+			t.Fatalf("lost or submitted an exit: %+v", run)
 		}
 	})
 }
 
-func TestLeaderGateChecksRoundMarketIdentityAndFinalWindow(t *testing.T) {
-	l, f, _ := onlineRound()
-	leader := brierBinding("wallet-8", flashModel, 1).Normalize()
-	leader.PredictionSourceMode = domain.PredictionSourceModeSandbox
-	keys := leaderPredictionKeys([]domain.Prediction{l}, leader)
-	otherVenue, otherMarket, wrongCondition := f, f, f
-	otherVenue.MarketSource = domain.MarketSourceKalshi
-	otherMarket.MarketID = "other"
-	wrongCondition.ConditionID = "other"
-	wrongCondition.PredictionAsOf = runQueueDecisionAt.Add(-3*time.Hour + time.Minute)
-	kept, held := keys.gate([]domain.Prediction{otherVenue, otherMarket, wrongCondition, f}, true, runQueueDecisionAt, 3*time.Hour)
-	if len(kept) != 1 || kept[0].ConditionID != f.ConditionID || held.waiting != 2 || held.conditionMismatch != 1 || held.expiresBeforeNextCycle != 1 {
-		t.Fatalf("kept=%+v, held=%+v", kept, held)
-	}
-}
-
-func TestSameSourceDirectGateStillUsesExactAsOf(t *testing.T) {
+func TestDirectDifferentAsOfTimesAreIndependent(t *testing.T) {
 	l, f, _ := onlineRound()
 	l.SandboxID = ""
-	for _, equal := range []bool{false, true} {
-		if equal {
-			l.PredictionAsOf = f.PredictionAsOf
-			l.GenerationID = 0
-		}
-		fixture := onlineQueue([]domain.Prediction{l, f})
-		fixture.params.Bindings[0].PredictionSourceMode = domain.PredictionSourceModeDirect
-		run := runFor(t, fixture.run(t), "wallet-2")
-		if equal != (predictionIDs(run.Request) == f.PredictionID) {
-			t.Fatalf("equal=%v, run=%+v", equal, run)
-		}
+	fixture := onlineQueue([]domain.Prediction{l, f})
+	fixture.params.Bindings[0].PredictionSourceMode = domain.PredictionSourceModeDirect
+	run := runFor(t, fixture.run(t), "wallet-2")
+	if predictionIDs(run.Request) != f.PredictionID {
+		t.Fatalf("unexpected direct input: %+v", run)
 	}
 }
 
-func TestFrozenInputsRecheckAccountChannelRunAndLeader(t *testing.T) {
+func TestFrozenInputsRecheckAccountChannelRunAndAvailability(t *testing.T) {
 	leader, _, liang := onlineRound()
 	for _, tc := range []struct {
 		name    string
@@ -570,7 +456,7 @@ func TestFrozenInputsRecheckAccountChannelRunAndLeader(t *testing.T) {
 		{"same model wrong channel", []domain.Prediction{leader, liang}, func(p *domain.Prediction) { p.SandboxID = "old-sandbox" }},
 		{"old run without wire metadata", []domain.Prediction{leader, liang}, func(p *domain.Prediction) { p.PredictionID = "old-run-2"; p.PredictionRun = 0 }},
 		{"explicit wrong run", []domain.Prediction{leader, liang}, func(p *domain.Prediction) { p.PredictionRun = 2 }},
-		{"leader missing", []domain.Prediction{liang}, func(p *domain.Prediction) {}},
+		{"own result missing", []domain.Prediction{leader}, func(p *domain.Prediction) {}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fixture := onlineQueue(tc.current)
@@ -598,13 +484,13 @@ func TestFrozenInputsRecheckAccountChannelRunAndLeader(t *testing.T) {
 	}
 }
 
-func TestFrozenLeaderHoldAllowsOnlyExit(t *testing.T) {
+func TestFrozenMissingOwnPredictionAllowsOnlyExit(t *testing.T) {
 	leader, _, liang := onlineRound()
 	seed := onlineQueue([]domain.Prediction{leader, liang})
 	seed.params.Strategy = &exitStrategy{}
 	seed.params.PositionSource = accountPositionSource{"wallet-3": {isolationLot("wallet-3", "lot-3", "market-1", "condition-1", "yes-1", 0)}}
 	frozen := runFor(t, seed.run(t), "wallet-3").Request
-	restart := onlineQueue([]domain.Prediction{liang})
+	restart := onlineQueue(nil)
 	restart.recorder.inputs = map[string]domain.StrategyDecisionRequest{frozen.CycleID: frozen}
 	restart.params.Strategy = &coverageBuyExitStrategy{}
 	run := runFor(t, restart.run(t), "wallet-3")
@@ -613,7 +499,7 @@ func TestFrozenLeaderHoldAllowsOnlyExit(t *testing.T) {
 	}
 }
 
-func TestCrossSourceConditionConflictIsolatesFollowerWithoutOlderFallback(t *testing.T) {
+func TestCrossSourceConditionConflictIsolatesDirectWithoutOlderFallback(t *testing.T) {
 	leader, astra, liang := onlineRound()
 	older := astra
 	older.PredictionID = "old-astra"
@@ -633,5 +519,57 @@ func TestCrossSourceConditionConflictIsolatesFollowerWithoutOlderFallback(t *tes
 	}
 	if _, err := service.Run(t.Context(), runQueueDecisionAt); err == nil || !strings.Contains(err.Error(), "conflicting market identity") {
 		t.Fatalf("same-source conflict: %v", err)
+	}
+}
+
+func TestNoWaitingConfigurationOrderAndOwnCoverage(t *testing.T) {
+	_, astra, flashDirect := onlineRound()
+	qwen := queuePrediction("qwen3.8-27b", 1, "qwen-only", 1, .69)
+	for _, order := range [][]string{
+		{"wallet-7", "wallet-6", "wallet-8", "wallet-9", "wallet-2", "wallet-3"},
+		{"wallet-7", "wallet-8", "wallet-6", "wallet-9", "wallet-2", "wallet-3"},
+		{"wallet-3", "wallet-2", "wallet-9", "wallet-8", "wallet-6", "wallet-7"},
+	} {
+		f := onlineQueue([]domain.Prediction{astra, flashDirect, qwen})
+		accounts := map[string]domain.StrategyExecutionBinding{}
+		for _, b := range f.params.Bindings {
+			accounts[b.ExecutionAccountID] = b
+		}
+		for id, peer := range map[string]string{"wallet-7": "wallet-8", "wallet-6": "wallet-9"} {
+			b := accounts[peer]
+			b.ExecutionAccountID = id
+			b.StrategyID = domain.StrategyIDMultfactorV2
+			accounts[id] = b
+		}
+		f.params.Bindings = nil
+		for _, id := range order {
+			f.params.Bindings = append(f.params.Bindings, accounts[id])
+		}
+		got := f.run(t)
+		if len(f.strategy.requests) != len(order) {
+			t.Fatal("incomplete account list")
+		}
+		own := map[string]string{"wallet-2": astra.PredictionID, "wallet-3": flashDirect.PredictionID, "wallet-6": qwen.PredictionID, "wallet-9": qwen.PredictionID}
+		for i, id := range order {
+			r := runFor(t, got, id)
+			if f.strategy.requests[i].Context.ExecutionAccountID != id || predictionIDs(r.Request) != own[id] || r.OrderSubmissionEnabled || len(r.Intents) > 0 {
+				t.Fatalf("%v: account %s received wrong input or order: %+v", order, id, r)
+			}
+			if (own[id] == "") != (r.EntryBlockReason == domain.StrategyEntryBlockIncompleteModelCoverage) {
+				t.Fatalf("coverage of %s: %s", id, r.EntryBlockReason)
+			}
+		}
+	}
+}
+
+func TestIndependentEntryReplayDoesNotPopulateFrozenEmptyRequest(t *testing.T) {
+	_, _, direct := onlineRound()
+	first := onlineQueue(nil)
+	frozen := runFor(t, first.run(t), "wallet-3").Request
+	retry := onlineQueue([]domain.Prediction{direct})
+	retry.recorder.inputs = map[string]domain.StrategyDecisionRequest{frozen.CycleID: frozen}
+	got := runFor(t, retry.run(t), "wallet-3")
+	if got.EntrySubmissionEnabled || !got.NotRun || got.Request.InputID != frozen.InputID || len(got.Request.Predictions) != 0 || len(got.Intents) != 0 {
+		t.Fatalf("replay added a trade to a frozen boundary: %+v", got)
 	}
 }

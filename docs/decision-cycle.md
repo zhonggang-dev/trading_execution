@@ -36,11 +36,12 @@ DECISION_CYCLE_ACCOUNTS_JSON（每账户一行）:
 10-minute UTC boundary T
   -> GET prediction_infra snapshot(as_of=T)
   -> filter each account by its configured DIRECT/SANDBOX provenance
-  -> select the newest fresh PIT result per Market/source model
+  -> select the newest fresh PIT result per venue, market, channel, model and run
   -> load every routed account's OPEN position lots (by account only)
-  -> capture CLOB books and [T-48h,T] midpoint histories once for the prediction/position token union
+  -> run venues in parallel, processing accounts in configuration order within each venue
+  -> capture this account’s CLOB books for its eligible predictions and OPEN lots
   -> normalize bids DESC / asks ASC / top 15 each side
-  -> atomically freeze the complete shared orderbook batch in PostgreSQL
+  -> atomically freeze this account’s orderbook batch in PostgreSQL
   -> one isolated trading.strategy_input.v4 per account, holding only
      that account's venue predictions, its own lots and their books
   -> POST strategy /api/v4/decisions (Idempotency-Key: cycle_id)
@@ -121,11 +122,10 @@ revision 不会覆盖正确来源。候选结果要求 `prediction_as_of` 和 `c
 符合来源与 freshness 契约的结果；缺失时只关闭该账户的 BUY entry，并继续允许其 OPEN lots 走合法
 SELL exit（例如某轮没有 Kalshi 预测，只有 `kalshi:main` 进入 sell-only）。
 Order submission 打开时该覆盖开关是强制项。
-发往 Python 前已确保 `prediction.model.name == context.model_id`。不同策略处理同一模型、来源及序号时复用完全相同的冻结
-prob 和盘口，但使用不同 `strategy_id`、`execution_account_id`、`cycle_id` 和 `input_id`。
-跨来源跟随只在先手同平台、同原始 `generation_id`、同市场和条件的唯一新鲜预测可见时放行入场。
-不等待先手成交。若来源不同但名称和序号相同，仍须分别选择，不能用自己的 Direct 回调冒充 Sandbox 先手。
-缺少轮次证据时保留持仓退出。恢复已冻结输入时重新核对该账户当轮实际准入的预测身份，避免切换来源后使用旧输入开仓。
+发往 Python 前已确保 `prediction.model.name == context.model_id`。不同账户可使用同一条预测，分别冻结各自盘口，每户都有自己的 `strategy_id`、`execution_account_id`、`cycle_id` 和 `input_id`。
+平台内按账户配置顺序逐户获取盘口和执行。每户只需自己的有效预测，无需等待其他账户的同题结果。
+不同来源、不同预测序号独立选择。原始轮次用于已发现的身份冲突核对，不要求其他模型同时回传。
+恢复已冻结输入时重新核对该账户当轮实际准入的预测身份，避免切换来源后使用旧输入开仓。
 运行日志会逐 binding 记录上游模型和 prediction count，空预测不再与“未调用”混淆。
 `positions` 按开仓批次发送当前账户的全部 OPEN lot，不按 token 聚合；`entry_price` 是开仓成交
 `gross_notional ÷ shares` 的完整精度，不是两位小数的 CLOB 展示价。`orderbooks` 覆盖

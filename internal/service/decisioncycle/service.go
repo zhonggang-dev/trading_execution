@@ -109,8 +109,7 @@ type Params struct {
 	RequireCompleteModelCoverage bool
 	// Bindings has one entry per execution account. Each account trades one
 	// venue (MarketSource) and only receives that venue's predictions and lots.
-	// The order is the execution order inside each venue, and the first active
-	// account of a (venue, strategy) group is that group's leader.
+	// Configuration order determines execution order within each venue.
 	Bindings []domain.StrategyExecutionBinding
 	// Optional defaults for legacy in-process callers. Configured accounts
 	// supply their trusted channel directly on each binding.
@@ -169,18 +168,12 @@ type Service struct {
 	routeInputPolicy             RouteInputPolicy
 	requireCompleteModelCoverage bool
 	bindings                     []domain.StrategyExecutionBinding
-	selectionBindings            []domain.StrategyExecutionBinding
 	activeBindings               []domain.StrategyExecutionBinding
 	// strategyBindings are the active bindings that still call the strategy;
 	// strategyEntryEnabledBindings additionally may emit BUY intents. Their
-	// prediction models, plus their group leaders', are the ones a cycle
-	// selects (predictionModels).
-	strategyBindings             []domain.StrategyExecutionBinding
-	strategyEntryEnabledBindings []domain.StrategyExecutionBinding
-	// leaders maps every follower account to the leader of its (venue,
-	// strategy) group. predictionModels are the source models a cycle selects:
-	// those of the strategy accounts that may buy, plus their leaders'.
-	leaders                          map[string]domain.StrategyExecutionBinding
+	// prediction models are the only ones selected for entry.
+	strategyBindings                 []domain.StrategyExecutionBinding
+	strategyEntryEnabledBindings     []domain.StrategyExecutionBinding
 	predictionModels                 []string
 	entryEnabledBindings             []domain.StrategyExecutionBinding
 	activeExecutionAccountIDs        []string
@@ -236,9 +229,6 @@ type BindingRunResult struct {
 	NotRun bool
 	// StrategyTimedOut marks an account whose own strategy call budget expired.
 	StrategyTimedOut bool
-	// LeaderGated counts the BUY predictions held back this cycle because the
-	// group leader's matching prediction was absent or ambiguous.
-	LeaderGated int
 	// FailureStage names where a failed account stopped (FailureStage*).
 	FailureStage           string
 	EntrySubmissionEnabled bool
@@ -329,15 +319,6 @@ func New(params Params) (*Service, error) {
 		return nil, fmt.Errorf("strategy-disabled accounts cannot exclude every active decision binding")
 	}
 	strategyEntryEnabledBindings := filterSubmissionEnabledBindings(entryEnabledBindings, strategyDisabledAccountSet)
-	leaders := groupLeaders(activeBindings)
-	selectionBindings := append([]domain.StrategyExecutionBinding(nil), strategyEntryEnabledBindings...)
-	for _, binding := range strategyEntryEnabledBindings {
-		if leader, follower := leaders[binding.ExecutionAccountID]; follower {
-			// A sell-only or paused leader still gates its followers, so its
-			// model must be selected even though it may not buy.
-			selectionBindings = append(selectionBindings, leader)
-		}
-	}
 	if params.Venue == "" {
 		return nil, fmt.Errorf("execution venue is required")
 	}
@@ -392,12 +373,10 @@ func New(params Params) (*Service, error) {
 		routeInputPolicy:                 params.RouteInputPolicy,
 		requireCompleteModelCoverage:     params.RequireCompleteModelCoverage,
 		bindings:                         bindings,
-		selectionBindings:                selectionBindings,
 		activeBindings:                   activeBindings,
 		strategyBindings:                 strategyBindings,
 		strategyEntryEnabledBindings:     strategyEntryEnabledBindings,
-		leaders:                          leaders,
-		predictionModels:                 configuredPredictionModels(selectionBindings),
+		predictionModels:                 configuredPredictionModels(strategyEntryEnabledBindings),
 		entryEnabledBindings:             entryEnabledBindings,
 		activeExecutionAccountIDs:        executionAccountIDs(activeBindings),
 		entryEnabledExecutionAccountIDs:  executionAccountIDs(entryEnabledBindings),
@@ -583,7 +562,6 @@ func (service *Service) runAccount(
 	run := BindingRunResult{
 		Context: executionContext, PredictionModelID: binding.PredictionModelID,
 		PredictionCount: len(input.predictions), PositionCount: len(input.positions),
-		LeaderGated:            input.leaderGated,
 		OrderSubmissionEnabled: service.submitEnabled,
 	}
 	fail := func(stage string, err error) (BindingRunResult, error) {
@@ -640,12 +618,9 @@ func (service *Service) runAccount(
 		params.books = bindingBooks
 	}
 	accountEntryDisabled := service.accountEntryDisabled(binding)
-	// Coverage is about the model delivering results, so predictions held by
-	// the leader gate still count: waiting for the leader is not a coverage
-	// incident. The same count is used on a replay of a stored input so the
-	// replayed entry policy matches the first attempt.
+	// Coverage is scoped to the account’s own fresh predictions.
 	var bindingCoverageErr error
-	if service.requireCompleteModelCoverage && len(input.predictions)+input.leaderGated == 0 {
+	if service.requireCompleteModelCoverage && len(input.predictions) == 0 {
 		bindingCoverageErr = fmt.Errorf(
 			"prediction snapshot has no fresh result for configured model %q", binding.PredictionModelID,
 		)
@@ -654,7 +629,6 @@ func (service *Service) runAccount(
 	params.entryBlockReason = entryBlockReason(predictionUnavailable, bindingCoverageErr, accountEntryDisabled)
 	result, runErr := service.runBinding(ctx, params)
 	result.PredictionModelID = binding.PredictionModelID
-	result.LeaderGated = input.leaderGated
 	result.Error = runErr
 	return result, runErr
 }
@@ -842,10 +816,12 @@ func (service *Service) runBinding(ctx context.Context, params runBindingParams)
 		return run, err
 	}
 	// A frozen input is immutable, but it is not an entry authorization.
-	// Compare the final claim against this cycle's account- and leader-filtered
+	// Compare the final claim against this cycle's account-filtered
 	// predictions. Run/generation are absent on the strategy wire, so use the
 	// exact upstream prediction identity, never model name alone.
-	if len(request.Predictions) > 0 && !sameAdmittedPredictions(request.Predictions, params.predictions) {
+	// An empty frozen request must not be upgraded when results arrive late.
+	// A boundary already blocked by an outage keeps its original exit policy.
+	if (params.allowEntries || len(request.Predictions) > 0) && !sameAdmittedPredictions(request.Predictions, params.predictions) {
 		params.allowEntries = false
 		if params.entryBlockReason == "" {
 			params.entryBlockReason = domain.StrategyEntryBlockIncompleteModelCoverage
@@ -1379,33 +1355,8 @@ func normalizeBindings(bindings []domain.StrategyExecutionBinding) ([]domain.Str
 		seenAccounts[binding.ExecutionAccountID] = struct{}{}
 		result[index] = binding
 	}
-	// The configuration order is kept: it is the execution order inside each
-	// venue lane (Run runs the two venues in parallel), and it decides which
-	// account leads its (venue, strategy) group.
+	// Keep configuration order within each venue lane.
 	return result, nil
-}
-
-// groupLeaders returns, for every follower account, the leader of its group:
-// the first account in configuration order with the same venue and strategy.
-// A group of one account has no follower. Only active (not quarantined)
-// accounts form groups; whether the leader may buy does not matter.
-func groupLeaders(bindings []domain.StrategyExecutionBinding) map[string]domain.StrategyExecutionBinding {
-	type groupKey struct {
-		venue    domain.MarketSource
-		strategy string
-	}
-	first := make(map[groupKey]domain.StrategyExecutionBinding, len(bindings))
-	leaders := make(map[string]domain.StrategyExecutionBinding)
-	for _, binding := range bindings {
-		key := groupKey{venue: binding.MarketSource.Normalize(), strategy: binding.StrategyID}
-		leader, exists := first[key]
-		if !exists {
-			first[key] = binding
-			continue
-		}
-		leaders[binding.ExecutionAccountID] = leader
-	}
-	return leaders
 }
 
 // normalizeBoundAccounts validates one account-level switch list against the
@@ -1521,8 +1472,8 @@ func filterAvailablePredictions(predictions []domain.Prediction, bindings []doma
 	return fresh, nil
 }
 
-// Resolve legacy defaults once, on the normalized copy. Selection and
-// leader matching always consult the binding, never a model-only map.
+// Resolve legacy defaults once, on the normalized copy. Selection always
+// consults the account binding, including its source channel.
 func resolvePredictionSourceModes(bindings []domain.StrategyExecutionBinding, defaults map[string]domain.PredictionSourceMode) error {
 	configured := make(map[string]bool)
 	for i, b := range bindings {

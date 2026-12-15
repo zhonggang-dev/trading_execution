@@ -312,7 +312,6 @@ type bindingRunSummary struct {
 	InputUnavailable          bool   `json:"input_unavailable,omitempty"`
 	VenueBooksUnavailable     bool   `json:"venue_books_unavailable,omitempty"`
 	NotRun                    bool   `json:"not_run,omitempty"`
-	LeaderGated               int    `json:"leader_gated,omitempty"`
 	FailureStage              string `json:"failure_stage,omitempty"`
 	Failed                    bool   `json:"failed"`
 }
@@ -337,7 +336,6 @@ func bindingRunSummaries(result decisioncycle.RunResult) []bindingRunSummary {
 			InputUnavailable:          run.InputUnavailable,
 			VenueBooksUnavailable:     run.VenueBooksUnavailable,
 			NotRun:                    run.NotRun,
-			LeaderGated:               run.LeaderGated,
 			FailureStage:              run.FailureStage,
 			Failed:                    run.Error != nil || run.EntryBlockReason != "",
 		})

@@ -1171,8 +1171,7 @@ func TestAccountEntryGateRoutesOnlyV41FlashPredictionsToWallet6AndWallet7(t *tes
 	oldGeminiPrediction.SourceJobID = "job-old-gemini"
 	oldGeminiPrediction.SandboxID = "sandbox-gemini"
 	oldGeminiPrediction.Model.Name = "gemini-3.6-flash"
-	// wallet-6 and wallet-7 lead their strategy groups; the sell-only echo
-	// accounts follow and have no BUY predictions to gate.
+	// Only wallet-6 and wallet-7 may receive BUY predictions.
 	bindings := []domain.StrategyExecutionBinding{
 		{PredictionModelID: "v4.1 flash", ModelID: "deepseek_masked", StrategyID: domain.StrategyIDMultfactorV1, ExecutionAccountID: "wallet-6"},
 		{PredictionModelID: "v4.1 flash", ModelID: "deepseek_masked", StrategyID: domain.StrategyIDMultfactorV2, ExecutionAccountID: "wallet-7"},
@@ -2759,8 +2758,7 @@ func testExecutionBinding() domain.StrategyExecutionBinding {
 	}
 }
 
-// fourWalletBindings gives every wallet its own strategy, so no wallet waits
-// for another model's leader (see the leader gate tests for that rule).
+// fourWalletBindings gives every wallet its own strategy.
 func fourWalletBindings() []domain.StrategyExecutionBinding {
 	return []domain.StrategyExecutionBinding{
 		{PredictionModelID: "echo-producer-v7", ModelID: "echo", StrategyID: domain.StrategyIDMultfactorV1, ExecutionAccountID: "main"},
