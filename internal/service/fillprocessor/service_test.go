@@ -208,3 +208,29 @@ func TestFillKeyIsOrderComponentScoped(t *testing.T) {
 		t.Fatal("one venue trade must produce distinct order-component fill keys")
 	}
 }
+
+func TestCalculateMoneyMicroFees(t *testing.T) {
+	for _, tc := range []struct {
+		side                             domain.Side
+		shares, price, gross, fee, delta domain.Decimal
+	}{
+		{domain.SideSell, "5", "0.995", "4.975", "0.000248", "4.974752"},
+		{domain.SideBuy, "13", "0.75", "9.75", "0.024375", "-9.774375"},
+		{domain.SideBuy, "19", "0.78", "14.82", "0.032604", "-14.852604"},
+	} {
+		f := authoritativeMoneyFill(tc.side, domain.LiquidityRoleTaker)
+		f.Shares, f.Price, f.GrossNotional, f.PlatformFeeRate, f.PlatformFee, f.TotalFee = tc.shares, tc.price, tc.gross, "0.01", tc.fee, tc.fee
+		if _, err := calculateMoney(f); err == nil {
+			t.Fatal("missing micro-fee receipt accepted")
+		}
+		f.SettlementEvidence = &domain.SettlementEvidence{CollateralDecimals: 6}
+		got, err := calculateMoney(f)
+		if err != nil || !got.NetCashDelta.Equal(tc.delta) {
+			t.Errorf("fee %s: got %s %v", tc.fee, got.NetCashDelta, err)
+		}
+		f.PlatformFee, f.TotalFee = "0.000249", "0.000249"
+		if _, err := calculateMoney(f); err == nil {
+			t.Fatal("unmatched fee accepted")
+		}
+	}
+}

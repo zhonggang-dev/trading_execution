@@ -1819,7 +1819,8 @@ func applyFillFeeEvidence(
 			return domain.Fill{}, fmt.Errorf("V2 maker fill contains a platform fee")
 		}
 	} else {
-		expectedFee, err := calculateV2PlatformFee(fill.Shares, fill.Price, schedule.Rate, schedule.Exponent)
+		scale := domain.PolygonFeeScale(platformFee)
+		expectedFee, err := calculateV2PlatformFee(fill.Shares, fill.Price, schedule.Rate, schedule.Exponent, scale)
 		if err != nil {
 			return domain.Fill{}, err
 		}
@@ -1833,7 +1834,7 @@ func applyFillFeeEvidence(
 				return domain.Fill{}, err
 			}
 			exactPrice := new(big.Rat).Quo(gross, shares)
-			chainFee, err := calculateV2PlatformFeeRat(shares, exactPrice, schedule.Rate, schedule.Exponent)
+			chainFee, err := calculateV2PlatformFeeRat(shares, exactPrice, schedule.Rate, schedule.Exponent, scale)
 			if err != nil || !platformFee.Equal(chainFee) {
 				return domain.Fill{}, fmt.Errorf("OrderFilled platform fee %s does not match V2 fee curve %s", platformFee, expectedFee)
 			}
@@ -1841,7 +1842,7 @@ func applyFillFeeEvidence(
 			// (exact when the quotient is finite). The ledger re-checks the fee
 			// against this decimal, so it must reproduce the exact-price fee.
 			chainPrice := truncatedRatDecimal(exactPrice, 18)
-			roundedFee, err := calculateV2PlatformFee(eventShares, chainPrice, schedule.Rate, schedule.Exponent)
+			roundedFee, err := calculateV2PlatformFee(eventShares, chainPrice, schedule.Rate, schedule.Exponent, scale)
 			if err != nil || !platformFee.Equal(roundedFee) {
 				return domain.Fill{}, fmt.Errorf("OrderFilled settlement price %s cannot reproduce platform fee %s", chainPrice, platformFee)
 			}
@@ -2003,6 +2004,7 @@ func calculateV2PlatformFee(
 	price domain.Decimal,
 	feeRate domain.Decimal,
 	exponent domain.Decimal,
+	scale int,
 ) (domain.Decimal, error) {
 	sharesRat, err := decimalRat(shares)
 	if err != nil {
@@ -2012,7 +2014,7 @@ func calculateV2PlatformFee(
 	if err != nil {
 		return "", err
 	}
-	return calculateV2PlatformFeeRat(sharesRat, priceRat, feeRate, exponent)
+	return calculateV2PlatformFeeRat(sharesRat, priceRat, feeRate, exponent, scale)
 }
 
 // calculateV2PlatformFeeRat evaluates the fee curve at an exact rational price.
@@ -2023,6 +2025,7 @@ func calculateV2PlatformFeeRat(
 	priceRat *big.Rat,
 	feeRate domain.Decimal,
 	exponent domain.Decimal,
+	scale int,
 ) (domain.Decimal, error) {
 	if err := validateFeeExponent(exponent); err != nil {
 		return "", err
@@ -2039,7 +2042,7 @@ func calculateV2PlatformFeeRat(
 	}
 	fee := new(big.Rat).Mul(sharesRat, rateRat)
 	fee.Mul(fee, powered)
-	return truncatedRatDecimal(fee, 5), nil
+	return truncatedRatDecimal(fee, scale), nil
 }
 
 func exactRatDecimal(value *big.Rat, maxScale int) (domain.Decimal, error) {
@@ -2060,9 +2063,7 @@ func exactRatDecimal(value *big.Rat, maxScale int) (domain.Decimal, error) {
 	return "", fmt.Errorf("decimal requires more than %d fractional digits", maxScale)
 }
 
-// truncatedRatDecimal truncates to the protocol's five-decimal fee quantum.
-// Polymarket documents fees below that quantum as zero, and the authoritative
-// V2 OrderFilled event reports the same downward precision rule.
+// truncatedRatDecimal truncates to the requested scale without rounding.
 func truncatedRatDecimal(value *big.Rat, scale int) domain.Decimal {
 	factor := new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(scale)), nil)
 	scaled := new(big.Rat).Mul(value, new(big.Rat).SetInt(factor))
