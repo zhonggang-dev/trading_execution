@@ -446,3 +446,38 @@ func TestDecisionCycleIsolationSameModelChannelsPostgresIntegration(t *testing.T
 		t.Fatal(accounts)
 	}
 }
+
+// Late results cannot reopen a boundary frozen without a prediction, including
+// inputs recorded by the previous release while another model was outstanding.
+func TestDecisionCycleIsolationFrozenEmptyInputPostgresIntegration(t *testing.T) {
+	fixture := newIsolationPGFixture(t)
+	fixture.predictions.snapshot.Predictions = nil
+	fixture.predictions.snapshot.ExpectedPredictions = nil
+	first, err := fixture.run(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(first.Runs) != 4 {
+		t.Fatal("unexpected number of accounts")
+	}
+	fixture.predictions.snapshot = isolationPGSnapshot()
+	replay, err := fixture.run(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, run := range replay.Runs {
+		if run.EntrySubmissionEnabled || len(run.Request.Predictions) != 0 || run.EntryBlockReason != domain.StrategyEntryBlockIncompleteModelCoverage {
+			t.Fatalf("reopened frozen input for %s", run.Context.ExecutionAccountID)
+		}
+	}
+	var blocked, buys int
+	if err := fixture.db.QueryRow(`SELECT count(*) FROM strategy_decision_runs WHERE output_payload->'entry_policy'->>'block_reason'=$1`, domain.StrategyEntryBlockIncompleteModelCoverage).Scan(&blocked); err != nil {
+		t.Fatal(err)
+	}
+	if err := fixture.db.QueryRow(`SELECT count(*) FROM strategy_order_intent_deliveries WHERE intent_payload->>'side'='BUY'`).Scan(&buys); err != nil {
+		t.Fatal(err)
+	}
+	if blocked != 4 || buys != 0 {
+		t.Fatalf("blocked=%d BUY=%d", blocked, buys)
+	}
+}

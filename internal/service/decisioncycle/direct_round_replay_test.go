@@ -110,21 +110,18 @@ func TestDirectRoundReplay(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				wantID, wantHeld := "", 1
-				if account == "wallet-8" {
-					wantHeld = 0
-				}
-				if arrived {
-					wantID, wantHeld = p.PredictionID, 0
+				wantID := ""
+				if account != "wallet-8" || arrived {
+					wantID = p.PredictionID
 					if len(run.Request.Predictions) != 1 || run.Request.Predictions[0].SourceMode() != p.SourceMode() || run.Request.Predictions[0].Outcomes[0].Probability != p.Outcomes[0].Probability {
 						t.Fatalf("%s received another channel or probability: %+v", account, run.Request.Predictions)
 					}
 					t.Logf("%s source=%s model=%q first_outcome_probability=%g", account, p.SourceMode(), p.Model.Name, p.Outcomes[0].Probability)
 				}
-				if run.Error != nil || run.LeaderGated != wantHeld || predictionIDs(run.Request) != wantID || run.OrderSubmissionEnabled || len(run.Intents) > 0 {
+				if run.Error != nil || predictionIDs(run.Request) != wantID || run.OrderSubmissionEnabled || len(run.Intents) > 0 {
 					t.Fatalf("%s arrived=%v: %+v", account, arrived, run)
 				}
-				t.Logf("generation=%d market=%s account=%s leader_arrived=%v held=%d forwarded=%q submission=%v", k.generation, k.market, account, arrived, run.LeaderGated, predictionIDs(run.Request), run.OrderSubmissionEnabled)
+				t.Logf("generation=%d market=%s account=%s sandbox_arrived=%v forwarded=%q submission=%v", k.generation, k.market, account, arrived, predictionIDs(run.Request), run.OrderSubmissionEnabled)
 			}
 		}
 	}

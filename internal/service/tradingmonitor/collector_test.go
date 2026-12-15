@@ -516,12 +516,11 @@ func TestMixedSourceCoverageDoesNotBorrowResultsAcrossAccounts(t *testing.T) {
 	snapshot.Predictions = append(snapshot.Predictions, direct)
 	p.Predictions = predictionFixture{snapshot: snapshot}
 	if c := find(t, collect(t, p), "prediction.coverage", follower.Scope()); c.Status != pm.Healthy || c.Evidence["source_mode"] != "DIRECT" || c.Evidence["effective_markets"] != "1" ||
-		c.Evidence["leader_gated"] != "1" || c.Evidence["leader_ready"] != "0" {
+		c.Evidence["leader_gated"] != "" || c.Evidence["leader_ready"] != "" {
 		t.Fatal(c)
 	}
 
-	// Even when the leader is paused, only its matching round can release
-	// the Direct follower. A task is distinct from an available result.
+	// Pausing a sibling must not affect this account’s coverage.
 	p.Bindings[0].StrategyDisabled = true
 	leader.GenerationID, direct.GenerationID = 42, 42
 	snapshot.Predictions = []domain.Prediction{leader, direct}
@@ -531,7 +530,7 @@ func TestMixedSourceCoverageDoesNotBorrowResultsAcrossAccounts(t *testing.T) {
 	}
 	p.Predictions = predictionFixture{snapshot: snapshot}
 	checks = collect(t, p)
-	if c := find(t, checks, "prediction.coverage", follower.Scope()); c.Evidence["leader_account"] != "account-a" || c.Evidence["leader_ready"] != "1" || c.Evidence["leader_gated"] != "0" {
+	if c := find(t, checks, "prediction.coverage", follower.Scope()); c.Evidence["leader_account"] != "" || c.Evidence["effective_markets"] != "1" {
 		t.Fatal(c)
 	}
 	if c := find(t, checks, "prediction.venue", "POLYMARKET/"+follower.Scope()); c.Evidence["expected_direct_tasks"] != "2" || c.Evidence["pending_direct_tasks"] != "1" {
@@ -560,7 +559,7 @@ func TestSameNameChannelsHaveIndependentCoverageAndTasks(t *testing.T) {
 	if c := find(t, checks, "prediction.coverage", p.Bindings[0].Scope()); c.Evidence["effective_markets"] != "0" || c.Evidence["wrong_source_rows"] != "0" {
 		t.Fatal(c)
 	}
-	if c := find(t, checks, "prediction.coverage", follower.Scope()); c.Evidence["leader_gated"] != "1" || c.Evidence["effective_markets"] != "1" {
+	if c := find(t, checks, "prediction.coverage", follower.Scope()); c.Status != pm.Healthy || c.Evidence["effective_markets"] != "1" {
 		t.Fatal(c)
 	}
 	for i, want := range []string{"0", "1"} {
@@ -570,7 +569,7 @@ func TestSameNameChannelsHaveIndependentCoverageAndTasks(t *testing.T) {
 	}
 	snapshot.Predictions = append(snapshot.Predictions, leader)
 	p.Predictions = predictionFixture{snapshot: snapshot}
-	if c := find(t, collect(t, p), "prediction.coverage", follower.Scope()); c.Evidence["leader_ready"] != "1" || c.Evidence["wrong_source_rows"] != "0" || c.Evidence["effective_markets"] != "1" {
+	if c := find(t, collect(t, p), "prediction.coverage", follower.Scope()); c.Status != pm.Healthy || c.Evidence["wrong_source_rows"] != "0" || c.Evidence["effective_markets"] != "1" {
 		t.Fatal(c)
 	}
 }

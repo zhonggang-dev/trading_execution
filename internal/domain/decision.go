@@ -71,8 +71,7 @@ type Prediction struct {
 	// never sent to the strategy or hashed into the strategy input identity.
 	// Zero (a producer without the field) means the first run.
 	PredictionRun int `json:"-"`
-	// GenerationID is the original published round of this task. Missing
-	// provenance cannot release a cross-channel follower. Like PredictionRun,
+	// GenerationID records the original round for identity checks. Like PredictionRun,
 	// it stays out of the strategy protocol and the input hash.
 	GenerationID int64 `json:"-"`
 }

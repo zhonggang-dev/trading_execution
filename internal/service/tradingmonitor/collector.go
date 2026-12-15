@@ -208,10 +208,6 @@ func (c *Collector) predictionChecks(snapshot domain.PredictionSnapshot, binding
 	for _, b := range c.params.Bindings {
 		configured = append(configured, b.StrategyExecutionBinding.Normalize())
 	}
-	coverage, err := decisioncycle.CrossSourceCoverageForMonitoring(snapshot.Predictions, effective, configured, now, c.params.PredictionLookback)
-	if err != nil {
-		return []pm.Check{{ID: "prediction.observation", Scope: "engine", Status: pm.Unknown, Summary: "跨来源先手预测配置无法确定"}}
-	}
 	checks := []pm.Check{}
 	for _, b := range bindings {
 		count := 0
@@ -254,8 +250,11 @@ func (c *Collector) predictionChecks(snapshot domain.PredictionSnapshot, binding
 			}
 		}
 		check := pm.Check{ID: "prediction.coverage", Scope: b.Scope(), Status: pm.Healthy, Summary: "路由具有有效开仓概率", Evidence: map[string]string{"source_model": b.PredictionModelID, "source_mode": string(b.PredictionSourceMode), "effective_markets": strconv.Itoa(count), "polymarket_markets": strconv.Itoa(byVenue[domain.MarketSourcePolymarket]), "kalshi_markets": strconv.Itoa(byVenue[domain.MarketSourceKalshi]), "wrong_source_rows": strconv.Itoa(wrongSource), "last_input_expires_at": stamp(expiresAt), "snapshot_id": snapshot.SnapshotID}}
-		gate, crossSource := coverage[b.ExecutionAccountID]
-		batchDirect := crossSource && b.PredictionSourceMode == domain.PredictionSourceModeDirect
+		// Mixed-channel strategies receive Direct batches on the same
+		// publication schedule regardless of account execution order.
+		batchDirect := b.PredictionSourceMode == domain.PredictionSourceModeDirect && slices.ContainsFunc(configured, func(other domain.StrategyExecutionBinding) bool {
+			return other.MarketSource.Normalize() == b.Venue() && other.StrategyID == b.StrategyID && other.PredictionSourceMode == domain.PredictionSourceModeSandbox
+		})
 		// Direct tasks can be retained by completed_at after their earlier
 		// prediction_as_of has expired. Keep them in venue diagnostics, but
 		// do not require entry coverage from a naturally expired batch.
@@ -293,16 +292,6 @@ func (c *Collector) predictionChecks(snapshot domain.PredictionSnapshot, binding
 				check.Status = pm.Warning
 				check.Summary = "当前有效概率即将全部过期"
 				check.Details = "若下一批没有及时回传，该路由将缺少开仓输入"
-			}
-		}
-		if crossSource && !b.EntryDisabled && c.params.SubmissionEnabled {
-			check.Evidence["leader_account"] = gate.LeaderAccount
-			check.Evidence["leader_gated"] = strconv.Itoa(gate.Held)
-			check.Evidence["leader_ready"] = strconv.Itoa(gate.Ready)
-			check.Evidence["held_expiring_within_interval"] = strconv.Itoa(gate.Expiring)
-			if gate.Held > 0 && check.Status == pm.Healthy {
-				check.Summary = "已收到预测，部分或全部市场等待同轮先手"
-				check.Details = "有效概率按先手过滤前统计，只有同轮同市场且条件一致的结果会进入买入策略"
 			}
 		}
 		checks = append(checks, check)
