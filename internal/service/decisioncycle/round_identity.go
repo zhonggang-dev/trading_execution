@@ -6,11 +6,9 @@ import (
 	"github.com/UniPat-AI/trading_execution/internal/domain"
 )
 
-// selectRoutedPredictions keeps the normal snapshot validator as the authority.
-// On a conflict only, a unique leader of the exact original generation can
-// disqualify a cross-source follower with a different condition. Select the
-// latest revision first so an older, matching revision never takes its place.
-// A row shared with any other route must satisfy the global validator.
+// Only predictions used exclusively by cross-source followers may be isolated.
+// Keep the original snapshot validator authoritative for leaders, same-source
+// routes and ambiguous revisions. Never substitute an older revision.
 func selectRoutedPredictions(
 	fresh []domain.Prediction, models []string, bindings []domain.StrategyExecutionBinding,
 	leaders map[string]domain.StrategyExecutionBinding,
@@ -19,7 +17,7 @@ func selectRoutedPredictions(
 	if err == nil || len(leaders) == 0 {
 		return selected, nil, err
 	}
-	keep := map[string]bool{}
+	required := map[string]bool{}
 	var latest []domain.Prediction
 	for _, b := range bindings {
 		var rows []domain.Prediction
@@ -33,24 +31,48 @@ func selectRoutedPredictions(
 			return nil, nil, err
 		}
 		leader, follows := leaders[b.ExecutionAccountID]
-		var keys leaderPredictionIndex
-		if follows && leader.PredictionSourceMode != b.PredictionSourceMode {
-			keys = leaderPredictionKeys(fresh, leader)
-		}
+		crossSource := follows && leader.PredictionSourceMode != b.PredictionSourceMode
 		for _, p := range rows {
-			if _, seen := keep[p.PredictionID]; !seen {
+			if _, seen := required[p.PredictionID]; !seen {
 				latest = append(latest, p)
 			}
-			condition := keys.rounds[roundMarketOf(p)]
-			keep[p.PredictionID] = keep[p.PredictionID] || condition == "" || condition == strings.TrimSpace(p.ConditionID)
+			required[p.PredictionID] = required[p.PredictionID] || !crossSource
 		}
 	}
+
+	// Market identity is global across revisions. This reference only rules
+	// out conflicts; the normal gate still requires unique, exact round proof.
+	type market struct {
+		venue domain.MarketSource
+		id    string
+	}
+	key := func(p domain.Prediction) market {
+		return market{p.MarketSource.Normalize(), strings.TrimSpace(p.MarketID)}
+	}
+	reference := make(map[market]domain.Prediction)
+	conflict := make(map[market]bool)
+	for _, p := range latest {
+		k := key(p)
+		previous, exists := reference[k]
+		if exists && !previous.SameMarketIdentity(p) {
+			conflict[k] = true
+		}
+		if !exists || required[p.PredictionID] {
+			reference[k] = p
+		}
+	}
+
 	var accepted, held []domain.Prediction
 	for _, p := range latest {
-		if keep[p.PredictionID] {
-			accepted = append(accepted, p)
-		} else {
+		k := key(p)
+		ref := reference[k]
+		// With no independent reference, conflicting early followers must
+		// all wait. Do not choose a winner by model name or arrival order.
+		if conflict[k] && !required[p.PredictionID] &&
+			(!required[ref.PredictionID] || !ref.SameMarketIdentity(p)) {
 			held = append(held, p)
+		} else {
+			accepted = append(accepted, p)
 		}
 	}
 	if len(held) == 0 {
