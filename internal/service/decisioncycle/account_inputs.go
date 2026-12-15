@@ -92,7 +92,7 @@ func (service *Service) loadPredictions(ctx context.Context, decisionAt time.Tim
 		return cyclePredictions{}, err
 	}
 	for _, p := range held {
-		service.log().Warn("cross-source follower condition mismatch", "prediction_id", p.PredictionID, "generation_id", p.GenerationID, "market_id", p.MarketID)
+		service.log().Warn("cross-source follower market identity conflict", "prediction_id", p.PredictionID, "generation_id", p.GenerationID, "market_id", p.MarketID)
 	}
 	return cyclePredictions{snapshotID: snapshot.SnapshotID, selected: selected, fresh: fresh}, nil
 }

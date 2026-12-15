@@ -164,27 +164,26 @@ func equivalentPredictionPayload(first, second Prediction) bool {
 	return reflect.DeepEqual(stripDeliveryIdentity(first), stripDeliveryIdentity(second))
 }
 
+// SameMarketIdentity compares the execution identity required across models.
+// Different probabilities or publication timestamps are expected.
+func (p Prediction) SameMarketIdentity(other Prediction) bool {
+	return p.MarketSource.Normalize() == other.MarketSource.Normalize() &&
+		strings.TrimSpace(p.MarketID) == strings.TrimSpace(other.MarketID) &&
+		strings.TrimSpace(p.ConditionID) == strings.TrimSpace(other.ConditionID) &&
+		p.NegRisk == other.NegRisk && samePredictionOutcomes(p.Outcomes, other.Outcomes)
+}
+
 func validatePredictionMarketIdentities(predictions []Prediction) error {
-	type identity struct {
-		conditionID string
-		negRisk     bool
-		outcomes    []PredictionOutcome
-	}
-	byMarket := make(map[string]identity)
+	byMarket := make(map[string]Prediction)
 	for _, prediction := range predictions {
 		marketID := strings.TrimSpace(prediction.MarketID)
 		key := string(prediction.MarketSource.Normalize()) + "\x00" + marketID
 		current, exists := byMarket[key]
 		if !exists {
-			byMarket[key] = identity{
-				conditionID: strings.TrimSpace(prediction.ConditionID),
-				negRisk:     prediction.NegRisk,
-				outcomes:    append([]PredictionOutcome(nil), prediction.Outcomes...),
-			}
+			byMarket[key] = prediction
 			continue
 		}
-		if current.conditionID != strings.TrimSpace(prediction.ConditionID) || current.negRisk != prediction.NegRisk ||
-			!samePredictionOutcomes(current.outcomes, prediction.Outcomes) {
+		if !current.SameMarketIdentity(prediction) {
 			return fmt.Errorf(
 				"prediction snapshot has conflicting market identity across models for market %q", prediction.MarketID,
 			)

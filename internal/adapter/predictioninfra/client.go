@@ -119,14 +119,38 @@ func unavailableStatus(status int) bool {
 	return status == http.StatusTooManyRequests || status >= 500
 }
 
+// A generation is optional evidence for cross-source BUYs only. Accept a
+// single positive JSON integer without rounding it through float64 or
+// coercing strings. Missing, malformed or duplicate evidence never unlocks
+// a follower and must not prevent other markets or exits from running.
+type roundEvidence struct {
+	seen bool
+	id   int64
+}
+
+func (e *roundEvidence) UnmarshalJSON(raw []byte) error {
+	if e.seen {
+		e.id = 0
+		return nil
+	}
+	e.seen = true
+	if len(raw) > 19 { // Decimal length of the maximum positive int64.
+		return nil
+	}
+	if id, err := strconv.ParseInt(string(raw), 10, 64); err == nil && id > 0 {
+		e.id = id
+	}
+	return nil
+}
+
 // Decode routing metadata separately because it is deliberately absent from
 // the strategy wire format. Legacy snapshots use run 1 and lack round evidence.
 func decodePredictionRouting(body []byte, predictions []domain.Prediction) error {
 	var routing struct {
 		Data struct {
 			Predictions []struct {
-				PredictionRun int   `json:"prediction_run"`
-				GenerationID  int64 `json:"generation_id"`
+				PredictionRun int           `json:"prediction_run"`
+				GenerationID  roundEvidence `json:"generation_id"`
 			} `json:"predictions"`
 		} `json:"data"`
 	}
@@ -145,9 +169,7 @@ func decodePredictionRouting(body []byte, predictions []domain.Prediction) error
 			return fmt.Errorf("prediction %q has invalid prediction_run %d", predictions[index].PredictionID, run)
 		}
 		predictions[index].PredictionRun = run
-		if entry.GenerationID > 0 {
-			predictions[index].GenerationID = entry.GenerationID
-		}
+		predictions[index].GenerationID = entry.GenerationID.id
 	}
 	return nil
 }

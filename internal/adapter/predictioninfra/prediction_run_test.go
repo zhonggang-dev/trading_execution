@@ -97,3 +97,19 @@ func TestSnapshotGenerationIsOptionalAndNeverSentToStrategy(t *testing.T) {
 		t.Fatalf("strategy wire = %s, err = %v", wire, err)
 	}
 }
+
+func TestSnapshotMalformedGenerationIsLocalToItsRow(t *testing.T) {
+	for _, value := range []string{`"101"`, `null`, `-5`, `0`, `101.0`, `true`, `{}`, `[101]`, `9223372036854775808`, `101,"generation_id":102`} {
+		t.Run(value, func(t *testing.T) {
+			body := strings.Replace(predictionRunSnapshotBody("1", "2"), `"prediction_run":1`, `"prediction_run":1,"generation_id":`+value, 1)
+			body = strings.Replace(body, `"prediction_run":2`, `"prediction_run":2,"generation_id":101`, 1)
+			snapshot, err := snapshotFromBody(t, body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(snapshot.Predictions) != 2 || snapshot.Predictions[0].GenerationID != 0 || snapshot.Predictions[1].GenerationID != 101 {
+				t.Fatalf("bad routing metadata: %+v", snapshot.Predictions)
+			}
+		})
+	}
+}

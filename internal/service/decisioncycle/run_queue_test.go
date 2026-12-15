@@ -714,3 +714,95 @@ func TestConfiguredLeaderOrderWithBothDirectWallets(t *testing.T) {
 		})
 	}
 }
+
+func TestRunCrossSourceConflictWithNoRoundProofKeepsOtherMarketsAndExits(t *testing.T) {
+	leader, astra, _ := onlineRound()
+	leader.GenerationID = 0
+	astra.ConditionID = "wrong-condition"
+	healthy := queuePrediction(flashModel, 1, "sandbox-2", 2, .61)
+	healthy.GenerationID = 102
+	f := onlineQueue([]domain.Prediction{leader, astra, healthy})
+	f.books.books = queueBooks(1, 2)
+	f.params.Strategy = &exitStrategy{}
+	f.params.PositionSource = accountPositionSource{"wallet-2": {isolationLot("wallet-2", "old-lot", "market-1", "condition-1", "yes-1", 0)}}
+	result := f.run(t)
+	if ids := predictionIDs(runFor(t, result, "wallet-8").Request); !strings.Contains(ids, healthy.PredictionID) {
+		t.Fatalf("unrelated market lost: %s", ids)
+	}
+	if run := runFor(t, result, "wallet-2"); len(run.Request.Predictions) != 0 || len(run.Response.Exits) != 1 || run.Error != nil {
+		t.Fatalf("conflict leaked into entry or blocked exit: %+v", run)
+	}
+}
+
+func TestRunEarlyCrossSourceFollowersDisagree(t *testing.T) {
+	_, astra, liang := onlineRound()
+	liang.ConditionID = "other-condition"
+	leader := queuePrediction(flashModel, 1, "sandbox-2", 2, .61)
+	leader.GenerationID = 102
+	healthy := queuePrediction(astraModel, 1, "", 2, .72)
+	healthy.PredictionID, healthy.SourceJobID, healthy.GenerationID = "healthy-2", "healthy-job-2", 102
+	early := queuePrediction(astraModel, 1, "", 3, .6)
+	early.PredictionID, early.SourceJobID, early.GenerationID = "early-3", "early-job-3", 103
+	for _, rows := range [][]domain.Prediction{
+		{astra, liang, healthy, leader, early},
+		{early, leader, healthy, liang, astra},
+	} {
+		f := onlineQueue(rows)
+		f.books.books = queueBooks(1, 2, 3)
+		got := f.run(t)
+		if run := runFor(t, got, "wallet-2"); predictionIDs(run.Request) != healthy.PredictionID || run.LeaderGated != 1 || len(run.Request.OrderBooks) != 2 {
+			t.Fatalf("bad market leaked, healthy market lost or normal wait not counted: %+v", run)
+		}
+		if run := runFor(t, got, "wallet-3"); len(run.Request.Predictions) != 0 || len(run.Request.OrderBooks) != 0 {
+			t.Fatalf("selected a winner without a reference: %+v", run)
+		}
+		selected, err := EffectivePredictionsForMonitoring(rows, f.params.Bindings, runQueueDecisionAt.Add(-3*time.Hour))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(selected) != 3 {
+			t.Fatalf("monitoring kept %d rows, want leader + healthy + early", len(selected))
+		}
+		for _, p := range selected {
+			if p.MarketID == astra.MarketID {
+				t.Fatalf("conflicting row counted in monitoring: %s", p.PredictionID)
+			}
+		}
+	}
+}
+
+func TestRunCrossSourceMarketConflictKeepsValidPeer(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*domain.Prediction)
+	}{
+		{"wrong generation and condition", func(p *domain.Prediction) { p.GenerationID++; p.ConditionID = "different" }},
+		{"same condition but wrong token", func(p *domain.Prediction) { p.Outcomes[1].TokenID = "other-token" }},
+		{"same condition but wrong neg risk", func(p *domain.Prediction) { p.NegRisk = !p.NegRisk }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			leader, astra, liang := onlineRound()
+			tc.change(&astra)
+			got := onlineQueue([]domain.Prediction{astra, leader, liang}).run(t)
+			if predictionIDs(runFor(t, got, "wallet-8").Request) != leader.PredictionID || predictionIDs(runFor(t, got, "wallet-3").Request) != liang.PredictionID || len(runFor(t, got, "wallet-2").Request.Predictions) != 0 {
+				t.Fatal("conflict did not isolate the exact follower")
+			}
+		})
+	}
+}
+
+func TestSharedCrossSourceFollowerIsNotDiscardedToHideConflict(t *testing.T) {
+	leader, astra, _ := onlineRound()
+	astra.ConditionID = "wrong"
+	f := onlineQueue([]domain.Prediction{leader, astra})
+	shared := f.params.Bindings[2]
+	shared.ExecutionAccountID, shared.StrategyID = "wallet-7", domain.StrategyIDMultfactorV2
+	f.params.Bindings = append(f.params.Bindings, shared)
+	service, err := New(f.params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := service.Run(t.Context(), runQueueDecisionAt); err == nil || !strings.Contains(err.Error(), "conflicting market identity") {
+		t.Fatalf("shared conflict was suppressed: %v", err)
+	}
+}
