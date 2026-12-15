@@ -401,3 +401,48 @@ func TestDecisionCycleIsolationRecoveryRejectionPostgresIntegration(t *testing.T
 		}
 	}
 }
+
+// One model, run, strategy and decision boundary still produce separate
+// immutable account inputs, even after a replay has lost the leader row.
+func TestDecisionCycleIsolationSameModelChannelsPostgresIntegration(t *testing.T) {
+	fixture := newIsolationPGFixture(t)
+	leader, direct := isolationPGPrediction(), isolationPGPrediction()
+	leader.GenerationID, direct.GenerationID = 42, 42
+	leader.SandboxID, leader.PredictionID, leader.SourceJobID = "sandbox-42", "pred-sandbox", "job-sandbox"
+	leader.PredictionAsOf = leader.PredictionAsOf.Add(12 * time.Minute)
+	leader.Outcomes[0].Probability, leader.Outcomes[1].Probability = .51, .49
+	fixture.predictions.snapshot.Predictions = []domain.Prediction{leader, direct}
+	snapshots, err := NewOrderBookSnapshotRecorder(fixture.db, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service, err := decisioncycle.New(decisioncycle.Params{
+		PredictionSource: fixture.predictions, PositionSource: isolationPGPositions{}, OrderBookSource: isolationPGBooks{},
+		SnapshotRecorder: snapshots, Strategy: fixture.strategy, Recorder: fixture.recorder, Venue: "polymarket-paper",
+		RequireCompleteModelCoverage: true, SubmitEnabled: false,
+		Bindings: []domain.StrategyExecutionBinding{
+			{ModelID: "model-a", StrategyID: "brier_mid_edge_once", ExecutionAccountID: "wallet-8", PredictionSourceMode: domain.PredictionSourceModeSandbox},
+			{ModelID: "model-a", StrategyID: "brier_mid_edge_once", ExecutionAccountID: "wallet-3", PredictionSourceMode: domain.PredictionSourceModeDirect},
+		},
+		Now: func() time.Time { return isolationPGDecisionAt.Add(20 * time.Second) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		got, err := service.Run(t.Context(), isolationPGDecisionAt)
+		if err != nil || len(got.Runs) != 2 {
+			t.Fatalf("attempt %d: %+v, err=%v", attempt, got, err)
+		}
+		for i, p := range []domain.Prediction{leader, direct} {
+			r := got.Runs[i]
+			if r.OrderSubmissionEnabled || len(r.Request.Predictions) != 1 || r.Request.Predictions[0].PredictionID != p.PredictionID || r.Request.Predictions[0].Outcomes[0].Probability != p.Outcomes[0].Probability {
+				t.Fatalf("attempt %d run=%+v", attempt, r)
+			}
+		}
+		fixture.predictions.snapshot.Predictions = []domain.Prediction{direct}
+	}
+	if accounts := isolationPGRunAccounts(t, fixture.db); len(accounts) != 2 || !accounts["wallet-8"] || !accounts["wallet-3"] {
+		t.Fatal(accounts)
+	}
+}

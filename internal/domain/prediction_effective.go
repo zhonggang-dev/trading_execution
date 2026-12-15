@@ -4,26 +4,30 @@ import (
 	"fmt"
 	"reflect"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 )
 
 // SelectEffectivePredictions converts an immutable lookback snapshot into one
-// deterministic PIT row per (market, configured source model, prediction run).
+// deterministic PIT row per (venue, market, channel, model, prediction run).
 // Runs of one model are independent: a newer run 2 never replaces run 1. It
 // also proves that models referring to the same Market agree on its execution
 // identity.
 func SelectEffectivePredictions(predictions []Prediction, modelIDs []string) ([]Prediction, error) {
 	models := predictionModelSet(modelIDs)
-	latest := make(map[string]Prediction)
+	type revisionKey struct {
+		venue         MarketSource
+		market, model string
+		mode          PredictionSourceMode
+		run           int
+	}
+	latest := make(map[revisionKey]Prediction)
 	for _, prediction := range predictions {
 		predictionModelID := strings.TrimSpace(prediction.Model.Name)
 		if _, selected := models[predictionModelID]; !selected {
 			continue
 		}
-		key := strings.TrimSpace(prediction.MarketID) + "\x00" + predictionModelID + "\x00" +
-			strconv.Itoa(prediction.EffectiveRun())
+		key := revisionKey{prediction.MarketSource.Normalize(), strings.TrimSpace(prediction.MarketID), predictionModelID, prediction.SourceMode(), prediction.EffectiveRun()}
 		current, exists := latest[key]
 		if !exists {
 			latest[key] = prediction
@@ -52,6 +56,9 @@ func SelectEffectivePredictions(predictions []Prediction, modelIDs []string) ([]
 		if result[i].Model.Name != result[j].Model.Name {
 			return result[i].Model.Name < result[j].Model.Name
 		}
+		if result[i].SourceMode() != result[j].SourceMode() {
+			return result[i].SourceMode() < result[j].SourceMode()
+		}
 		if result[i].EffectiveRun() != result[j].EffectiveRun() {
 			return result[i].EffectiveRun() < result[j].EffectiveRun()
 		}
@@ -64,7 +71,7 @@ func SelectEffectivePredictions(predictions []Prediction, modelIDs []string) ([]
 }
 
 // SelectEffectivePredictionExpectations reduces the immutable producer task
-// manifest to the latest task for each (market, configured source model). A
+// manifest to the latest task for each (venue, market, configured source model). A
 // newer PENDING task deliberately replaces an older COMPLETED task so an old
 // probability cannot make the current generation look complete.
 func SelectEffectivePredictionExpectations(expectations []PredictionExpectation, modelIDs []string) ([]PredictionExpectation, error) {
@@ -75,7 +82,7 @@ func SelectEffectivePredictionExpectations(expectations []PredictionExpectation,
 		if _, selected := models[modelID]; !selected {
 			continue
 		}
-		key := strings.TrimSpace(expectation.MarketID) + "\x00" + modelID
+		key := string(expectation.MarketSource.Normalize()) + "\x00" + strings.TrimSpace(expectation.MarketID) + "\x00" + modelID
 		current, exists := latest[key]
 		if !exists || predictionExpectationIsNewer(expectation, current) {
 			latest[key] = expectation
@@ -151,6 +158,7 @@ func equivalentPredictionPayload(first, second Prediction) bool {
 		prediction.CompletedAt = time.Time{}
 		prediction.AvailableAt = time.Time{}
 		prediction.PredictionRun = 0
+		prediction.GenerationID = 0
 		return prediction
 	}
 	return reflect.DeepEqual(stripDeliveryIdentity(first), stripDeliveryIdentity(second))
@@ -165,9 +173,10 @@ func validatePredictionMarketIdentities(predictions []Prediction) error {
 	byMarket := make(map[string]identity)
 	for _, prediction := range predictions {
 		marketID := strings.TrimSpace(prediction.MarketID)
-		current, exists := byMarket[marketID]
+		key := string(prediction.MarketSource.Normalize()) + "\x00" + marketID
+		current, exists := byMarket[key]
 		if !exists {
-			byMarket[marketID] = identity{
+			byMarket[key] = identity{
 				conditionID: strings.TrimSpace(prediction.ConditionID),
 				negRisk:     prediction.NegRisk,
 				outcomes:    append([]PredictionOutcome(nil), prediction.Outcomes...),
@@ -192,9 +201,10 @@ func validateExpectationMarketIdentities(expectations []PredictionExpectation) e
 	byMarket := make(map[string]identity)
 	for _, expectation := range expectations {
 		marketID := strings.TrimSpace(expectation.MarketID)
-		current, exists := byMarket[marketID]
+		key := string(expectation.MarketSource.Normalize()) + "\x00" + marketID
+		current, exists := byMarket[key]
 		if !exists {
-			byMarket[marketID] = identity{
+			byMarket[key] = identity{
 				conditionID: strings.TrimSpace(expectation.ConditionID),
 				outcomes:    append([]PredictionOutcome(nil), expectation.Outcomes...),
 			}

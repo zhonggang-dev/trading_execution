@@ -35,7 +35,7 @@ DECISION_CYCLE_ACCOUNTS_JSON（每账户一行）:
 ```text
 10-minute UTC boundary T
   -> GET prediction_infra snapshot(as_of=T)
-  -> filter each source model by its configured DIRECT/SANDBOX provenance
+  -> filter each account by its configured DIRECT/SANDBOX provenance
   -> select the newest fresh PIT result per Market/source model
   -> load every routed account's OPEN position lots (by account only)
   -> capture CLOB books and [T-48h,T] midpoint histories once for the prediction/position token union
@@ -109,22 +109,23 @@ Kalshi 盘口可能跳过中间 tick，因此不套用固定的两 tick 距离�
 `predictions` 每个周期发送配置模型在该账户平台上的全部当前有效 Market。一条 Market/Model 预测仍包含两个按原始
 Outcome 顺序对齐且和为 1 的概率和 token，而不是只传一个脱离 Outcome 的 `prob`。
 Prediction snapshot 保留 lookback 内的 immutable 结果，同时携带由 Direct Prediction task
-生成的 `expected_predictions[]`。Trading 的运行时来源契约由
-`DECISION_CYCLE_PREDICTION_SOURCE_MODE`（默认 `SANDBOX`）固定：`DIRECT` 只接受空
+生成的 `expected_predictions[]`。Trading 优先使用账户行的 `prediction_source_mode`，缺省继承
+`DECISION_CYCLE_PREDICTION_SOURCE_MODE`（默认 `SANDBOX`）。`DIRECT` 只接受空
 `sandbox_id`，`SANDBOX` 只接受非空 `sandbox_id`。来源过滤在 freshness 与 effective selection 之前执行，因此错误来源中更新的
 revision 不会覆盖正确来源。候选结果要求 `prediction_as_of` 和 `completed_at` 均不早于
 `decision_at - DECISION_CYCLE_PREDICTION_LOOKBACK`，再按 `prediction_as_of`、
-`available_at`、`completed_at` 选择每个 `(market_id, prediction_model_id)` 的最新结果；三类时间戳
+`available_at`、`completed_at` 选择每个 `(market_source, market_id, prediction_model_id, prediction_source_mode, prediction_run)` 的最新结果；三类时间戳
 完全相同但 payload 不同的 revision 会因歧义直接失败，等价 delivery duplicate 才按 prediction ID
 确定性择一。不同模型对同一 Market 的 Condition、Outcome 顺序和 token 必须完全一致。
 `DECISION_CYCLE_REQUIRE_COMPLETE_MODEL_COVERAGE=true` 时，每个账户在自己的平台上至少要有一条
 符合来源与 freshness 契约的结果；缺失时只关闭该账户的 BUY entry，并继续允许其 OPEN lots 走合法
 SELL exit（例如某轮没有 Kalshi 预测，只有 `kalshi:main` 进入 sell-only）。
 Order submission 打开时该覆盖开关是强制项。
-发往 Python 前已确保 `prediction.model.name == context.model_id`。不同策略处理同一模型时复用完全相同的冻结
+发往 Python 前已确保 `prediction.model.name == context.model_id`。不同策略处理同一模型、来源及序号时复用完全相同的冻结
 prob 和盘口，但使用不同 `strategy_id`、`execution_account_id`、`cycle_id` 和 `input_id`。
-某个模型当轮没有 Market 时仍调用对应 binding，因为该钱包可能还有需要退出的 OPEN lots；
-严格覆盖模式会关闭整个周期的 entry intent 构建并把该轮标记为失败，不会把这种不完整矩阵视为健康。
+跨来源跟随只在先手同平台、同原始 `generation_id`、同市场和条件的唯一新鲜预测可见时放行入场。
+不等待先手成交。若来源不同但名称和序号相同，仍须分别选择，不能用自己的 Direct 回调冒充 Sandbox 先手。
+缺少轮次证据时保留持仓退出。恢复已冻结输入时重新核对该账户当轮实际准入的预测身份，避免切换来源后使用旧输入开仓。
 运行日志会逐 binding 记录上游模型和 prediction count，空预测不再与“未调用”混淆。
 `positions` 按开仓批次发送当前账户的全部 OPEN lot，不按 token 聚合；`entry_price` 是开仓成交
 `gross_notional ÷ shares` 的完整精度，不是两位小数的 CLOB 展示价。`orderbooks` 覆盖

@@ -71,6 +71,10 @@ type Prediction struct {
 	// never sent to the strategy or hashed into the strategy input identity.
 	// Zero (a producer without the field) means the first run.
 	PredictionRun int `json:"-"`
+	// GenerationID is the original published round of this task. Missing
+	// provenance cannot release a cross-channel follower. Like PredictionRun,
+	// it stays out of the strategy protocol and the input hash.
+	GenerationID int64 `json:"-"`
 }
 
 // MaxPredictionRun is the largest prediction_run an account may select.
@@ -84,14 +88,20 @@ func (prediction Prediction) EffectiveRun() int {
 	return prediction.PredictionRun
 }
 
-// PredictionSourceMode fixes the trusted result channel for one upstream
-// prediction model. DIRECT rows have no SandboxID; SANDBOX rows must have one.
+// PredictionSourceMode identifies a result channel independently of the model.
 type PredictionSourceMode string
 
 const (
 	PredictionSourceModeDirect  PredictionSourceMode = "DIRECT"
 	PredictionSourceModeSandbox PredictionSourceMode = "SANDBOX"
 )
+
+func (prediction Prediction) SourceMode() PredictionSourceMode {
+	if strings.TrimSpace(prediction.SandboxID) == "" {
+		return PredictionSourceModeDirect
+	}
+	return PredictionSourceModeSandbox
+}
 
 // Valid reports whether mode is one of the two deliberately supported source
 // channels. Values are exact and are never whitespace- or case-normalized.
@@ -597,19 +607,26 @@ type StrategyExecutionContext struct {
 // account uses (1-3); zero means 1. Like PredictionModelID it never reaches
 // the strategy.
 type StrategyExecutionBinding struct {
-	PredictionModelID  string       `json:"prediction_model_id,omitempty"`
-	PredictionRun      int          `json:"prediction_run,omitempty"`
-	ModelID            string       `json:"model_id"`
-	StrategyID         string       `json:"strategy_id"`
-	ExecutionAccountID string       `json:"execution_account_id"`
-	MarketSource       MarketSource `json:"market_source,omitempty"`
+	PredictionModelID    string               `json:"prediction_model_id,omitempty"`
+	PredictionSourceMode PredictionSourceMode `json:"prediction_source_mode,omitempty"`
+	PredictionRun        int                  `json:"prediction_run,omitempty"`
+	ModelID              string               `json:"model_id"`
+	StrategyID           string               `json:"strategy_id"`
+	ExecutionAccountID   string               `json:"execution_account_id"`
+	MarketSource         MarketSource         `json:"market_source,omitempty"`
 }
 
 // SelectsPrediction reports whether the prediction is the one this account
-// uses: same source model and same run. Another run never substitutes.
+// uses. A Direct result cannot satisfy a Sandbox binding of the same model.
 func (binding StrategyExecutionBinding) SelectsPrediction(prediction Prediction) bool {
+	return binding.SelectsModelRun(prediction) && binding.PredictionSourceMode == prediction.SourceMode()
+}
+
+// SelectsModelRun is for channel diagnostics before the source check.
+func (binding StrategyExecutionBinding) SelectsModelRun(prediction Prediction) bool {
 	binding = binding.Normalize()
-	return strings.TrimSpace(prediction.Model.Name) == binding.PredictionModelID &&
+	return prediction.MarketSource.Normalize() == binding.MarketSource &&
+		strings.TrimSpace(prediction.Model.Name) == binding.PredictionModelID &&
 		prediction.EffectiveRun() == binding.PredictionRun
 }
 
@@ -685,6 +702,9 @@ func (binding StrategyExecutionBinding) Validate() error {
 	binding = binding.Normalize()
 	if binding.PredictionModelID == "" {
 		return fmt.Errorf("prediction_model_id is required")
+	}
+	if binding.PredictionSourceMode != "" && !binding.PredictionSourceMode.Valid() {
+		return fmt.Errorf("prediction source mode for configured model %q is unknown: %q", binding.PredictionModelID, binding.PredictionSourceMode)
 	}
 	if binding.PredictionRun < 1 || binding.PredictionRun > MaxPredictionRun {
 		return fmt.Errorf("prediction_run must be between 1 and %d", MaxPredictionRun)

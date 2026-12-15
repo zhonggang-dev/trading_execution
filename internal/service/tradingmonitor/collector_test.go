@@ -487,3 +487,139 @@ func TestPredictionCoverageCountsOnlyTheAccountsRun(t *testing.T) {
 		t.Fatal(check)
 	}
 }
+
+func TestMixedSourceCoverageDoesNotBorrowResultsAcrossAccounts(t *testing.T) {
+	p := fixtureParams()
+	const model = "Astra 6.3 Persistent"
+	p.SourceModes[model] = domain.PredictionSourceModeDirect
+	follower := Binding{StrategyExecutionBinding: domain.StrategyExecutionBinding{
+		PredictionModelID: model, ModelID: model, PredictionRun: 1,
+		StrategyID: "strategy-a", ExecutionAccountID: "wallet-2", MarketSource: domain.MarketSourcePolymarket,
+	}}
+	p.Bindings = append(p.Bindings, follower)
+	leader := validPrediction("market-a", domain.MarketSourcePolymarket, testNow.Add(-time.Hour))
+	wrongChannel := leader
+	wrongChannel.PredictionID, wrongChannel.Model.Name = "sandbox-astra", model
+	wrongRun := wrongChannel
+	wrongRun.PredictionID, wrongRun.SandboxID, wrongRun.PredictionRun = "direct-astra-2", "", 2
+	snapshot := domain.PredictionSnapshot{SnapshotID: "snapshot-mixed", Predictions: []domain.Prediction{leader, wrongChannel, wrongRun}}
+	p.Predictions = predictionFixture{snapshot: snapshot}
+	checks := collect(t, p)
+	if c := find(t, checks, "prediction.coverage", p.Bindings[0].Scope()); c.Status != pm.Healthy || c.Evidence["source_mode"] != "SANDBOX" {
+		t.Fatal(c)
+	}
+	if c := find(t, checks, "prediction.coverage", follower.Scope()); c.Status != pm.Suppressed || c.Evidence["effective_markets"] != "0" || c.Evidence["wrong_source_rows"] != "1" {
+		t.Fatal(c)
+	}
+	direct := wrongRun
+	direct.PredictionID, direct.PredictionRun = "direct-astra-1", 1
+	snapshot.Predictions = append(snapshot.Predictions, direct)
+	p.Predictions = predictionFixture{snapshot: snapshot}
+	if c := find(t, collect(t, p), "prediction.coverage", follower.Scope()); c.Status != pm.Healthy || c.Evidence["source_mode"] != "DIRECT" || c.Evidence["effective_markets"] != "1" ||
+		c.Evidence["leader_gated"] != "1" || c.Evidence["leader_ready"] != "0" {
+		t.Fatal(c)
+	}
+
+	// Even when the leader is paused, only its matching round can release
+	// the Direct follower. A task is distinct from an available result.
+	p.Bindings[0].StrategyDisabled = true
+	leader.GenerationID, direct.GenerationID = 42, 42
+	snapshot.Predictions = []domain.Prediction{leader, direct}
+	snapshot.ExpectedPredictions = []domain.PredictionExpectation{
+		{MarketID: "market-a", PredictionModelID: model, Status: domain.PredictionExpectationCompleted},
+		{MarketID: "market-b", PredictionModelID: model, Status: domain.PredictionExpectationPending, TaskAvailableAt: testNow.Add(-time.Minute)},
+	}
+	p.Predictions = predictionFixture{snapshot: snapshot}
+	checks = collect(t, p)
+	if c := find(t, checks, "prediction.coverage", follower.Scope()); c.Evidence["leader_account"] != "account-a" || c.Evidence["leader_ready"] != "1" || c.Evidence["leader_gated"] != "0" {
+		t.Fatal(c)
+	}
+	if c := find(t, checks, "prediction.venue", "POLYMARKET/"+follower.Scope()); c.Evidence["expected_direct_tasks"] != "2" || c.Evidence["pending_direct_tasks"] != "1" {
+		t.Fatal(c)
+	}
+}
+
+func TestSameNameChannelsHaveIndependentCoverageAndTasks(t *testing.T) {
+	p := fixtureParams()
+	p.SourceModes = nil
+	p.Bindings[0].PredictionSourceMode = domain.PredictionSourceModeSandbox
+	follower := p.Bindings[0]
+	follower.ExecutionAccountID = "wallet-3"
+	follower.PredictionSourceMode = domain.PredictionSourceModeDirect
+	p.Bindings = append(p.Bindings, follower)
+	leader := validPrediction("market-a", domain.MarketSourcePolymarket, testNow.Add(-time.Hour))
+	leader.GenerationID = 42
+	direct := leader
+	direct.PredictionID, direct.SandboxID = "pred-direct", ""
+	snapshot := domain.PredictionSnapshot{
+		Predictions:         []domain.Prediction{direct},
+		ExpectedPredictions: []domain.PredictionExpectation{{MarketID: "market-a", PredictionModelID: direct.Model.Name, Status: domain.PredictionExpectationCompleted}},
+	}
+	p.Predictions = predictionFixture{snapshot: snapshot}
+	checks := collect(t, p)
+	if c := find(t, checks, "prediction.coverage", p.Bindings[0].Scope()); c.Evidence["effective_markets"] != "0" || c.Evidence["wrong_source_rows"] != "0" {
+		t.Fatal(c)
+	}
+	if c := find(t, checks, "prediction.coverage", follower.Scope()); c.Evidence["leader_gated"] != "1" || c.Evidence["effective_markets"] != "1" {
+		t.Fatal(c)
+	}
+	for i, want := range []string{"0", "1"} {
+		if c := find(t, checks, "prediction.venue", "POLYMARKET/"+p.Bindings[i].Scope()); c.Evidence["expected_direct_tasks"] != want {
+			t.Fatal(c)
+		}
+	}
+	snapshot.Predictions = append(snapshot.Predictions, leader)
+	p.Predictions = predictionFixture{snapshot: snapshot}
+	if c := find(t, collect(t, p), "prediction.coverage", follower.Scope()); c.Evidence["leader_ready"] != "1" || c.Evidence["wrong_source_rows"] != "0" || c.Evidence["effective_markets"] != "1" {
+		t.Fatal(c)
+	}
+}
+
+func TestRoundDirectQuietWindowRequiresNoMatchingTask(t *testing.T) {
+	p := fixtureParams()
+	b := p.Bindings[0]
+	b.ExecutionAccountID = "wallet-3"
+	b.PredictionSourceMode = domain.PredictionSourceModeDirect
+	p.Bindings = append(p.Bindings, b)
+	manifest := domain.PredictionExpectation{MarketID: "market-a", PredictionModelID: b.PredictionModelID, Status: domain.PredictionExpectationPending, TaskAvailableAt: testNow.Add(-time.Hour), MarketSource: domain.MarketSourceKalshi}
+	for _, tc := range []struct {
+		venue domain.MarketSource
+		want  string
+	}{{domain.MarketSourceKalshi, pm.Suppressed}, {domain.MarketSourcePolymarket, pm.Critical}} {
+		manifest.MarketSource = tc.venue
+		p.Predictions = predictionFixture{snapshot: domain.PredictionSnapshot{ExpectedPredictions: []domain.PredictionExpectation{manifest}}}
+		if c := find(t, collect(t, p), "prediction.coverage", b.Scope()); c.Status != tc.want {
+			t.Fatalf("venue=%s check=%+v", tc.venue, c)
+		}
+	}
+}
+
+func TestRoundDirectLateCompletionDoesNotExtendCoverageWindow(t *testing.T) {
+	p := fixtureParams()
+	follower := p.Bindings[0]
+	follower.ExecutionAccountID = "wallet-3"
+	follower.PredictionSourceMode = domain.PredictionSourceModeDirect
+	p.Bindings = append(p.Bindings, follower)
+	at := testNow.Add(-p.PredictionLookback - 10*time.Minute)
+	row := validPrediction("expired", domain.MarketSourcePolymarket, at)
+	row.SandboxID = ""
+	row.CompletedAt = at.Add(14 * time.Minute)
+	row.AvailableAt = row.CompletedAt
+	manifest := domain.PredictionExpectation{MarketID: row.MarketID, PredictionModelID: row.Model.Name, MarketSource: row.MarketSource, PredictionAsOf: at, TaskAvailableAt: at, Status: domain.PredictionExpectationCompleted, ResultAvailableAt: &row.AvailableAt}
+	check := func(want string) {
+		t.Helper()
+		p.Predictions = predictionFixture{snapshot: domain.PredictionSnapshot{Predictions: []domain.Prediction{row}, ExpectedPredictions: []domain.PredictionExpectation{manifest}}}
+		if c := find(t, collect(t, p), "prediction.coverage", follower.Scope()); c.Status != want {
+			t.Fatal(c)
+		}
+	}
+	check(pm.Suppressed)
+	manifest.PredictionAsOf = testNow.Add(-p.PredictionLookback)
+	check(pm.Critical)
+	manifest.Status = domain.PredictionExpectationPending
+	manifest.ResultAvailableAt = nil
+	manifest.TaskAvailableAt = testNow.Add(-time.Minute)
+	check(pm.Suppressed)
+	manifest.TaskAvailableAt = testNow.Add(-31 * time.Minute)
+	check(pm.Critical)
+}

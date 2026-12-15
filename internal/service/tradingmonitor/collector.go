@@ -4,8 +4,8 @@ package tradingmonitor
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/UniPat-AI/trading_execution/internal/domain"
@@ -61,11 +61,12 @@ func New(params Params) (*Collector, error) {
 		return nil, fmt.Errorf("trading monitoring requires positive business timing limits")
 	}
 	params.Bindings = append([]Binding(nil), params.Bindings...)
-	modes := make(map[string]domain.PredictionSourceMode, len(params.SourceModes))
-	for k, v := range params.SourceModes {
-		modes[k] = v
+	for i, b := range params.Bindings {
+		params.Bindings[i].StrategyExecutionBinding = b.StrategyExecutionBinding.Normalize()
+		if b.PredictionSourceMode == "" {
+			params.Bindings[i].PredictionSourceMode = params.SourceModes[b.PredictionModelID]
+		}
 	}
-	params.SourceModes = modes
 	return &Collector{params: params}, nil
 }
 
@@ -183,12 +184,14 @@ func (c *Collector) accountChecks(ctx context.Context, b Binding) []pm.Check {
 
 func (c *Collector) predictionChecks(snapshot domain.PredictionSnapshot, bindings []Binding, now time.Time) []pm.Check {
 	models := []string{}
+	var routes []domain.StrategyExecutionBinding
 	seen := map[string]bool{}
 	for _, b := range bindings {
 		if b.EntryDisabled || !c.params.SubmissionEnabled {
 			continue
 		}
-		if !seen[b.PredictionModelID] {
+		routes = append(routes, b.StrategyExecutionBinding)
+		if b.PredictionSourceMode == domain.PredictionSourceModeDirect && !seen[b.PredictionModelID] {
 			models = append(models, b.PredictionModelID)
 			seen[b.PredictionModelID] = true
 		}
@@ -197,9 +200,17 @@ func (c *Collector) predictionChecks(snapshot domain.PredictionSnapshot, binding
 	if expectationErr != nil {
 		return []pm.Check{{ID: "prediction.observation", Scope: "engine", Status: pm.Unknown, Summary: "任务期望身份无法确定"}}
 	}
-	effective, err := decisioncycle.EffectivePredictionsForMonitoring(snapshot.Predictions, models, c.params.SourceModes, now.Add(-c.params.PredictionLookback))
+	effective, err := decisioncycle.EffectivePredictionsForMonitoring(snapshot.Predictions, routes, now.Add(-c.params.PredictionLookback))
 	if err != nil {
 		return []pm.Check{{ID: "prediction.observation", Scope: "engine", Status: pm.Unknown, Summary: "概率来源或版本身份无法确定", Details: "复用生产实际筛选规则，歧义结果不作为有效概率"}}
+	}
+	configured := make([]domain.StrategyExecutionBinding, 0, len(c.params.Bindings))
+	for _, b := range c.params.Bindings {
+		configured = append(configured, b.StrategyExecutionBinding.Normalize())
+	}
+	coverage, err := decisioncycle.CrossSourceCoverageForMonitoring(snapshot.Predictions, effective, configured, now, c.params.PredictionLookback)
+	if err != nil {
+		return []pm.Check{{ID: "prediction.observation", Scope: "engine", Status: pm.Unknown, Summary: "跨来源先手预测配置无法确定"}}
 	}
 	checks := []pm.Check{}
 	for _, b := range bindings {
@@ -208,11 +219,10 @@ func (c *Collector) predictionChecks(snapshot domain.PredictionSnapshot, binding
 		expiresAt := time.Time{}
 		byVenue := map[domain.MarketSource]int{}
 		for _, raw := range snapshot.Predictions {
-			if !b.SelectsPrediction(raw) {
-				continue
-			}
-			mode := c.params.SourceModes[b.PredictionModelID]
-			if (mode == domain.PredictionSourceModeSandbox && strings.TrimSpace(raw.SandboxID) == "") || (mode == domain.PredictionSourceModeDirect && strings.TrimSpace(raw.SandboxID) != "") {
+			// A sibling account may deliberately use the same model and
+			// run over the other channel. Its row is not a misdelivery.
+			if b.SelectsModelRun(raw) && raw.SourceMode() != b.PredictionSourceMode &&
+				!slices.ContainsFunc(configured, func(other domain.StrategyExecutionBinding) bool { return other.SelectsPrediction(raw) }) {
 				wrongSource++
 			}
 		}
@@ -243,23 +253,41 @@ func (c *Collector) predictionChecks(snapshot domain.PredictionSnapshot, binding
 				expiresAt = expires
 			}
 		}
-		check := pm.Check{ID: "prediction.coverage", Scope: b.Scope(), Status: pm.Healthy, Summary: "路由具有有效开仓概率", Evidence: map[string]string{"source_model": b.PredictionModelID, "source_mode": string(c.params.SourceModes[b.PredictionModelID]), "effective_markets": strconv.Itoa(count), "polymarket_markets": strconv.Itoa(byVenue[domain.MarketSourcePolymarket]), "kalshi_markets": strconv.Itoa(byVenue[domain.MarketSourceKalshi]), "wrong_source_rows": strconv.Itoa(wrongSource), "last_input_expires_at": stamp(expiresAt), "snapshot_id": snapshot.SnapshotID}}
+		check := pm.Check{ID: "prediction.coverage", Scope: b.Scope(), Status: pm.Healthy, Summary: "路由具有有效开仓概率", Evidence: map[string]string{"source_model": b.PredictionModelID, "source_mode": string(b.PredictionSourceMode), "effective_markets": strconv.Itoa(count), "polymarket_markets": strconv.Itoa(byVenue[domain.MarketSourcePolymarket]), "kalshi_markets": strconv.Itoa(byVenue[domain.MarketSourceKalshi]), "wrong_source_rows": strconv.Itoa(wrongSource), "last_input_expires_at": stamp(expiresAt), "snapshot_id": snapshot.SnapshotID}}
+		gate, crossSource := coverage[b.ExecutionAccountID]
+		batchDirect := crossSource && b.PredictionSourceMode == domain.PredictionSourceModeDirect
+		// Direct tasks can be retained by completed_at after their earlier
+		// prediction_as_of has expired. Keep them in venue diagnostics, but
+		// do not require entry coverage from a naturally expired batch.
+		needsCoverage := slices.ContainsFunc(expectations, func(e domain.PredictionExpectation) bool {
+			if e.PredictionModelID != b.PredictionModelID || normalizedVenue(e.MarketSource) != b.Venue() {
+				return false
+			}
+			if e.Status == domain.PredictionExpectationPending {
+				return now.Sub(e.TaskAvailableAt) > min(30*time.Minute, c.params.PredictionLookback/4)
+			}
+			return !e.PredictionAsOf.Before(now.Add(-c.params.PredictionLookback))
+		})
 		switch {
 		case b.EntryDisabled || !c.params.SubmissionEnabled:
 			check.Status = pm.Suppressed
 			check.Summary = "路由按配置不要求新开仓概率"
-		case c.params.SourceModes[b.PredictionModelID] == domain.PredictionSourceModeSandbox && count == 0:
+		case b.PredictionSourceMode == domain.PredictionSourceModeSandbox && count == 0:
 			check.Status = pm.Suppressed
 			check.Summary = "Sandbox 批次当前没有有效开仓概率"
 			check.Details = "Sandbox 按预测计划批次供给，不要求全天连续有概率；零覆盖仅作诊断，具体任务失败与超预算由上游和 Worker 检查"
+		case batchDirect && count == 0 && !needsCoverage:
+			check.Status = pm.Suppressed
+			check.Summary = "轮次 Direct 路由暂无到期应交付的有效预测"
+			check.Details = "已过期的结果和预算内等待任务保留在分来源统计。未派发时由中台按发布成员核对"
 		case count == 0:
 			check.Status = pm.Critical
 			check.Summary = "活动路由缺少可交易概率"
 			check.Details = "按精确源模型、DIRECT/SANDBOX、PIT 和有效期过滤后为空；只说明开仓输入不足，不说明 SELL/撤单失效"
 		case expiresAt.Sub(now) <= min(30*time.Minute, c.params.PredictionLookback/4):
-			if c.params.SourceModes[b.PredictionModelID] == domain.PredictionSourceModeSandbox {
+			if b.PredictionSourceMode == domain.PredictionSourceModeSandbox || batchDirect {
 				check.Status = pm.Suppressed
-				check.Summary = "Sandbox 批次概率即将自然到期"
+				check.Summary = "批次概率即将自然到期"
 				check.Details = "保留生产有效期和真实覆盖数量；不将批次之间的正常空窗解释为预测故障"
 			} else {
 				check.Status = pm.Warning
@@ -267,12 +295,26 @@ func (c *Collector) predictionChecks(snapshot domain.PredictionSnapshot, binding
 				check.Details = "若下一批没有及时回传，该路由将缺少开仓输入"
 			}
 		}
+		if crossSource && !b.EntryDisabled && c.params.SubmissionEnabled {
+			check.Evidence["leader_account"] = gate.LeaderAccount
+			check.Evidence["leader_gated"] = strconv.Itoa(gate.Held)
+			check.Evidence["leader_ready"] = strconv.Itoa(gate.Ready)
+			check.Evidence["held_expiring_within_interval"] = strconv.Itoa(gate.Expiring)
+			if gate.Held > 0 && check.Status == pm.Healthy {
+				check.Summary = "已收到预测，部分或全部市场等待同轮先手"
+				check.Details = "有效概率按先手过滤前统计，只有同轮同市场且条件一致的结果会进入买入策略"
+			}
+		}
 		checks = append(checks, check)
 		for _, venue := range []domain.MarketSource{domain.MarketSourcePolymarket, domain.MarketSourceKalshi} {
-			pending := 0
+			expected, pending := 0, 0
 			oldestPending := time.Time{}
 			for _, e := range expectations {
-				if c.params.SourceModes[b.PredictionModelID] == domain.PredictionSourceModeDirect && e.PredictionModelID == b.PredictionModelID && normalizedVenue(e.MarketSource) == venue && e.Status == domain.PredictionExpectationPending {
+				if b.PredictionSourceMode != domain.PredictionSourceModeDirect || e.PredictionModelID != b.PredictionModelID || normalizedVenue(e.MarketSource) != venue {
+					continue
+				}
+				expected++
+				if e.Status == domain.PredictionExpectationPending {
 					pending++
 					if oldestPending.IsZero() || e.TaskAvailableAt.Before(oldestPending) {
 						oldestPending = e.TaskAvailableAt
@@ -302,11 +344,14 @@ func (c *Collector) predictionChecks(snapshot domain.PredictionSnapshot, binding
 						summary = "该来源有超时预测任务且没有有效结果"
 					}
 				}
-			} else if byVenue[venue] == 0 && pending == 0 {
+			} else if byVenue[venue] == 0 && expected > 0 {
+				status = pm.Suppressed
+				summary = "已回传 Direct 任务，当前无有效开仓概率"
+			} else if byVenue[venue] == 0 {
 				status = pm.Suppressed
 				summary = "缺少该来源的应预测集合，不单独判定缺盘"
 			}
-			checks = append(checks, pm.Check{ID: "prediction.venue", Scope: string(venue) + "/" + b.Scope(), Status: status, Summary: summary, Details: "Sandbox 的应预测集合由中台 dispatch 观测，不能从已有结果并集反推；Direct 等待预算仅用于提醒，不改变业务资格", Evidence: map[string]string{"effective_markets": strconv.Itoa(byVenue[venue]), "pending_direct_tasks": strconv.Itoa(pending), "oldest_pending_at": stamp(oldestPending)}})
+			checks = append(checks, pm.Check{ID: "prediction.venue", Scope: string(venue) + "/" + b.Scope(), Status: status, Summary: summary, Details: "Sandbox 的应预测集合由中台 dispatch 观测，不能从已有结果并集反推；Direct 等待预算仅用于提醒，不改变业务资格", Evidence: map[string]string{"effective_markets": strconv.Itoa(byVenue[venue]), "expected_direct_tasks": strconv.Itoa(expected), "pending_direct_tasks": strconv.Itoa(pending), "oldest_pending_at": stamp(oldestPending)}})
 		}
 	}
 	return checks

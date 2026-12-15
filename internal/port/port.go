@@ -607,6 +607,9 @@ type DecisionRecorder interface {
 	// of the same boundary reuses it (including its orderbooks) instead of
 	// capturing new market data.
 	FindInput(ctx context.Context, cycleID string) (stored domain.StrategyDecisionRequest, found bool, err error)
+	// HasOutput checks whether this exact input was already finalized. Its
+	// durable deliveries are then owned by the ordinary recovery pass.
+	HasOutput(ctx context.Context, cycleID, inputID string) (bool, error)
 	// ClaimOutput atomically freezes the validated output and, only when
 	// submissionEnabled was true for this first claim, its complete SUBMIT
 	// intent set. Replays must use the same mode and exact intent set.
