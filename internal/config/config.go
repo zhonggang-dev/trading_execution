@@ -88,7 +88,7 @@ type DecisionCycle struct {
 	// lots belong to their account, so changing the model never strands an
 	// open position.
 	PredictionModelID string
-	// PredictionSourceMode fixes the trusted result channel of every model.
+	// PredictionSourceMode is the default channel for accounts without an override.
 	PredictionSourceMode domain.PredictionSourceMode
 	// Accounts lists every execution account the decision cycle owns, one row
 	// per account. An account trades exactly one venue.
@@ -307,6 +307,8 @@ type DecisionAccount struct {
 	MarketSource       domain.MarketSource `json:"market_source"`
 	// PredictionModelID is optional; empty uses DECISION_CYCLE_PREDICTION_MODEL_ID.
 	PredictionModelID string `json:"prediction_model_id,omitempty"`
+	// PredictionSourceMode overrides the default for this account only.
+	PredictionSourceMode domain.PredictionSourceMode `json:"prediction_source_mode,omitempty"`
 	// PredictionRun is optional (1-3): which repeated prediction of the model
 	// the account uses. Empty or 0 means the first run.
 	PredictionRun int                 `json:"prediction_run,omitempty"`
@@ -344,21 +346,19 @@ func (cycle DecisionCycle) Bindings() []domain.StrategyExecutionBinding {
 		modelID := cycle.accountPredictionModel(account)
 		bindings = append(bindings, domain.StrategyExecutionBinding{
 			PredictionModelID: modelID, PredictionRun: account.PredictionRun, ModelID: modelID,
-			StrategyID: account.StrategyID, ExecutionAccountID: account.ExecutionAccountID,
+			PredictionSourceMode: cycle.accountSourceMode(account),
+			StrategyID:           account.StrategyID, ExecutionAccountID: account.ExecutionAccountID,
 			MarketSource: account.MarketSource,
 		}.Normalize())
 	}
 	return bindings
 }
 
-// PredictionSourceModes returns the source mode of every model the accounts
-// use. All models share DECISION_CYCLE_PREDICTION_SOURCE_MODE.
-func (cycle DecisionCycle) PredictionSourceModes() map[string]domain.PredictionSourceMode {
-	modes := make(map[string]domain.PredictionSourceMode, len(cycle.Accounts))
-	for _, account := range cycle.Accounts {
-		modes[cycle.accountPredictionModel(account)] = cycle.PredictionSourceMode
+func (cycle DecisionCycle) accountSourceMode(account DecisionAccount) domain.PredictionSourceMode {
+	if account.PredictionSourceMode != "" {
+		return account.PredictionSourceMode
 	}
-	return modes
+	return cycle.PredictionSourceMode
 }
 
 // EntryDisabledAccounts returns the accounts that may not buy: SELL_ONLY and
@@ -1199,6 +1199,7 @@ func decodeDecisionAccounts(value string) ([]DecisionAccount, error) {
 		account.ExecutionAccountID = strings.TrimSpace(account.ExecutionAccountID)
 		account.MarketSource = domain.MarketSource(strings.ToUpper(strings.TrimSpace(string(account.MarketSource))))
 		account.PredictionModelID = strings.TrimSpace(account.PredictionModelID)
+		account.PredictionSourceMode = domain.PredictionSourceMode(strings.ToUpper(strings.TrimSpace(string(account.PredictionSourceMode))))
 		account.StrategyID = domain.CanonicalStrategyID(account.StrategyID)
 		account.Mode = DecisionAccountMode(strings.ToUpper(strings.TrimSpace(string(account.Mode))))
 	}
@@ -1332,6 +1333,10 @@ func validateDecisionAccounts(cycle DecisionCycle, kalshiAccounts []KalshiLiveAc
 				account.ExecutionAccountID, domain.MaxPredictionRun)
 		}
 		accountModelID := cycle.accountPredictionModel(account)
+		mode := cycle.accountSourceMode(account)
+		if !mode.Valid() {
+			return fmt.Errorf("DECISION_CYCLE_ACCOUNTS_JSON account %q prediction_source_mode must be DIRECT or SANDBOX", account.ExecutionAccountID)
+		}
 		binding := domain.StrategyExecutionBinding{
 			PredictionModelID: accountModelID, PredictionRun: account.PredictionRun, ModelID: accountModelID,
 			StrategyID: account.StrategyID, ExecutionAccountID: account.ExecutionAccountID,

@@ -98,3 +98,21 @@ func TestConsoleV2RuntimeReportsMaintenanceAccountsAsSubmissionDisabled(t *testi
 		t.Fatalf("runtime after leaving maintenance = %#v", value.Submission)
 	}
 }
+
+func TestConsoleV2ProjectsPerAccountSourceModes(t *testing.T) {
+	cfg := config.Config{DecisionCycle: config.DecisionCycle{
+		PredictionModelID: "v4.1 flash", PredictionSourceMode: domain.PredictionSourceModeSandbox,
+		Accounts: []config.DecisionAccount{
+			{ExecutionAccountID: "wallet-8", StrategyID: "brier_mid_edge_once", Mode: config.DecisionAccountActive},
+			{ExecutionAccountID: "wallet-2", StrategyID: "brier_mid_edge_once", Mode: config.DecisionAccountPaused,
+				PredictionModelID: "Astra 6.3 Persistent", PredictionSourceMode: domain.PredictionSourceModeDirect},
+			{ExecutionAccountID: "wallet-3", StrategyID: "brier_mid_edge_once", Mode: config.DecisionAccountPaused,
+				PredictionModelID: "v4.1 flash", PredictionSourceMode: domain.PredictionSourceModeDirect},
+		},
+	}}
+	bindings := consoleV2RuntimeConfig(cfg, nil, time.Now()).Bindings
+	if len(bindings) != 3 || bindings[2].PredictionModelID != bindings[0].PredictionModelID || bindings[2].SourceMode != "DIRECT" || bindings[0].SourceMode != "SANDBOX" || bindings[1].SourceMode != "DIRECT" ||
+		bindings[1].PredictionModelID != "Astra 6.3 Persistent" || bindings[1].PredictionRun != 1 || bindings[1].Mode != "PAUSED" {
+		t.Fatalf("bindings = %#v", bindings)
+	}
+}

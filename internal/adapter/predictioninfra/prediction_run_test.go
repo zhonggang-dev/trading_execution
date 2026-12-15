@@ -79,3 +79,21 @@ func TestSnapshotRejectsNegativePredictionRun(t *testing.T) {
 		t.Fatalf("Snapshot() error = %v, want invalid prediction_run", err)
 	}
 }
+
+func TestSnapshotGenerationIsOptionalAndNeverSentToStrategy(t *testing.T) {
+	body := strings.Replace(predictionRunSnapshotBody("1", "2", "3"), `"prediction_run":1`, `"prediction_run":1,"generation_id":9007199254740993`, 1)
+	body = strings.Replace(body, `"prediction_run":2`, `"prediction_run":2,"generation_id":-1`, 1)
+	snapshot, err := snapshotFromBody(t, body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []int64{9007199254740993, 0, 0} {
+		if p := snapshot.Predictions[i]; p.GenerationID != want || p.PredictionRun != i+1 {
+			t.Fatalf("routing metadata = %+v", p)
+		}
+	}
+	wire, err := json.Marshal(snapshot.Predictions)
+	if err != nil || strings.Contains(string(wire), "generation_id") {
+		t.Fatalf("strategy wire = %s, err = %v", wire, err)
+	}
+}

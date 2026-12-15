@@ -166,7 +166,7 @@ func TestSelectEffectivePredictionsKeepsEachRun(t *testing.T) {
 
 func TestStrategyExecutionBindingSelectsOnlyItsRun(t *testing.T) {
 	prediction := effectivePredictionFixture(time.Date(2026, 8, 21, 4, 20, 0, 0, time.UTC))
-	binding := StrategyExecutionBinding{PredictionModelID: "producer-a", ModelID: "logical", StrategyID: "s", ExecutionAccountID: "a"}
+	binding := StrategyExecutionBinding{PredictionSourceMode: PredictionSourceModeDirect, PredictionModelID: "producer-a", ModelID: "logical", StrategyID: "s", ExecutionAccountID: "a"}
 	if !binding.SelectsPrediction(prediction) {
 		t.Fatal("default binding must select a prediction without a run (run 1)")
 	}
@@ -187,5 +187,33 @@ func TestStrategyExecutionBindingSelectsOnlyItsRun(t *testing.T) {
 	binding.PredictionRun = 0
 	if normalized := binding.Normalize(); normalized.PredictionRun != 1 || normalized.Validate() != nil {
 		t.Fatalf("Normalize() = %#v, want run 1", normalized)
+	}
+}
+
+func TestPITDoesNotMergeIdenticalModelRunAcrossChannels(t *testing.T) {
+	sandbox := effectivePredictionFixture(time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC))
+	sandbox.SandboxID = "sandbox"
+	direct := sandbox
+	direct.PredictionID, direct.SandboxID = "pred-direct", ""
+	direct.Outcomes = append([]PredictionOutcome(nil), sandbox.Outcomes...)
+	direct.Outcomes[0].Probability, direct.Outcomes[1].Probability = .41, .59
+	for _, input := range [][]Prediction{{sandbox, direct}, {direct, sandbox}} {
+		got, err := SelectEffectivePredictions(input, []string{sandbox.Model.Name})
+		if err != nil || len(got) != 2 || got[0].PredictionID != direct.PredictionID || got[1].PredictionID != sandbox.PredictionID {
+			t.Fatalf("results=%v err=%v", got, err)
+		}
+	}
+}
+
+func TestExpectationMarketIdentityIsVenueScoped(t *testing.T) {
+	pm := effectiveExpectationFixture(time.Now())
+	pm.MarketSource = MarketSourcePolymarket
+	other := pm
+	other.MarketSource = MarketSourceKalshi
+	other.ConditionID = "other-condition"
+	other.PredictionID = "other-prediction"
+	got, err := SelectEffectivePredictionExpectations([]PredictionExpectation{pm, other}, []string{pm.PredictionModelID})
+	if err != nil || len(got) != 2 {
+		t.Fatalf("expectations: %+v err: %v", got, err)
 	}
 }

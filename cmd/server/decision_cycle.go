@@ -154,7 +154,6 @@ func buildDecisionRunner(params buildDecisionRunnerParams) (*decisionrunner.Runn
 		RouteInputPolicy:             params.routeInputPolicy,
 		RequireCompleteModelCoverage: cycleConfig.RequireCompleteModelCoverage,
 		Bindings:                     cycleConfig.Bindings(),
-		PredictionSourceModes:        cycleConfig.PredictionSourceModes(),
 		Venue:                        params.cfg.Execution.Venue,
 		PredictionLookback:           cycleConfig.PredictionLookback,
 		DeliveryStaleAge:             cycleConfig.Timeout,

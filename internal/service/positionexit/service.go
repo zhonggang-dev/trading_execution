@@ -169,7 +169,7 @@ func (service *Service) Run(ctx context.Context, decisionAt time.Time) (RunResul
 		}
 		if predictionErr == nil {
 			effectivePredictions, predictionErr = domain.SelectEffectivePredictions(
-				liveDirectPredictions(predictionSnapshot.Predictions),
+				predictionsForExitRoutes(predictionSnapshot.Predictions, service.bindings),
 				predictionModelsForExitBindings(service.bindings),
 			)
 			if predictionErr == nil {
@@ -242,16 +242,17 @@ func (service *Service) Run(ctx context.Context, decisionAt time.Time) (RunResul
 	return result, errors.Join(runErrors...)
 }
 
-// liveDirectPredictions keeps Sandbox results out of a live exit decision. A
-// newer Sandbox row may share the same model and Market identity, but it must
-// never replace the Direct probability used by a production account.
-func liveDirectPredictions(predictions []domain.Prediction) []domain.Prediction {
+// Select channels before resolving revisions. Legacy exit jobs that did not
+// configure a channel continue to use DIRECT.
+func predictionsForExitRoutes(predictions []domain.Prediction, bindings []domain.StrategyExecutionBinding) []domain.Prediction {
 	result := make([]domain.Prediction, 0, len(predictions))
-	for _, prediction := range predictions {
-		if strings.TrimSpace(prediction.SandboxID) != "" {
-			continue
+	for _, p := range predictions {
+		for _, b := range bindings {
+			if b.SelectsPrediction(p) {
+				result = append(result, p)
+				break
+			}
 		}
-		result = append(result, prediction)
 	}
 	return result
 }
@@ -936,7 +937,10 @@ func normalizeBindings(bindings []domain.StrategyExecutionBinding) ([]domain.Str
 		if err := binding.Validate(); err != nil {
 			return nil, fmt.Errorf("binding %d: %w", index, err)
 		}
-		pair := binding.ModelID + "\x00" + binding.StrategyID
+		if binding.PredictionSourceMode == "" {
+			binding.PredictionSourceMode = domain.PredictionSourceModeDirect
+		}
+		pair := binding.ModelID + "\x00" + binding.StrategyID + "\x00" + string(binding.PredictionSourceMode)
 		if _, exists := seenPairs[pair]; exists {
 			return nil, fmt.Errorf("duplicate model/strategy binding %q/%q", binding.ModelID, binding.StrategyID)
 		}

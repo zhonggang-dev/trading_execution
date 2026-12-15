@@ -226,6 +226,17 @@ func (recorder *fakeRecorder) FindInput(_ context.Context, cycleID string) (doma
 	return stored, found, nil
 }
 
+func (recorder *fakeRecorder) HasOutput(_ context.Context, cycleID, inputID string) (bool, error) {
+	recorder.mu.Lock()
+	defer recorder.mu.Unlock()
+	for _, out := range recorder.claimedOutputs {
+		if out.CycleID == cycleID && out.InputID == inputID {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // ClaimOutput 模拟幂等认领并保存测试数据。
 func (recorder *fakeRecorder) ClaimOutput(_ context.Context, response domain.StrategyDecisionResponse, intents []domain.OrderIntent, submissionEnabled bool) (domain.StrategyDecisionResponse, bool, error) {
 	recorder.mu.Lock()
@@ -1450,9 +1461,9 @@ func TestSelectAvailablePredictionsRejectsMissingOrUnknownSourceMode(t *testing.
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			_, err := selectAvailablePredictions(nil, []string{"producer-a"}, test.modes, time.Time{})
+			err := resolvePredictionSourceModes([]domain.StrategyExecutionBinding{{PredictionModelID: "producer-a"}}, test.modes)
 			if err == nil || !strings.Contains(err.Error(), test.want) {
-				t.Fatalf("selectAvailablePredictions() error = %v, want %q", err, test.want)
+				t.Fatalf("resolvePredictionSourceModes() error = %v, want %q", err, test.want)
 			}
 		})
 	}

@@ -27,7 +27,6 @@ func buildPipelineMonitor(cfg config.Config, db *sql.DB, live *liveRuntime, star
 		Enabled: cfg.DecisionCycle.Enabled, SubmissionEnabled: cfg.DecisionCycle.OrderSubmissionEnabled,
 		StartedAt: started, Interval: cfg.DecisionCycle.Interval, MaxStartLateness: cfg.DecisionCycle.MaxStartLateness,
 		CycleTimeout: cfg.DecisionCycle.Timeout, PredictionLookback: cfg.DecisionCycle.PredictionLookback,
-		SourceModes: cfg.DecisionCycle.PredictionSourceModes(),
 	}
 	if p.Interval <= 0 {
 		p.Interval = 10 * time.Minute

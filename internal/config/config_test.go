@@ -662,6 +662,9 @@ func TestLoadDecisionAccountsDerivesTheProductionTopology(t *testing.T) {
 		{PredictionModelID: "v4.1 flash", PredictionRun: 1, ModelID: "v4.1 flash", StrategyID: domain.StrategyIDMultfactorV2, ExecutionAccountID: "wallet-7", MarketSource: domain.MarketSourcePolymarket},
 		{PredictionModelID: "v4.1 flash", PredictionRun: 1, ModelID: "v4.1 flash", StrategyID: "brier_mid_edge_once", ExecutionAccountID: "kalshi:main", MarketSource: domain.MarketSourceKalshi},
 	}
+	for i := range want {
+		want[i].PredictionSourceMode = domain.PredictionSourceModeSandbox
+	}
 	if got := cycle.Bindings(); fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("Bindings() =\n%#v\nwant\n%#v", got, want)
 	}
@@ -670,9 +673,6 @@ func TestLoadDecisionAccountsDerivesTheProductionTopology(t *testing.T) {
 	}
 	if got := cycle.StrategyDisabledAccounts(); fmt.Sprint(got) != "[wallet-1]" {
 		t.Fatalf("StrategyDisabledAccounts() = %v", got)
-	}
-	if got := cycle.PredictionSourceModes(); len(got) != 1 || got["v4.1 flash"] != domain.PredictionSourceModeSandbox {
-		t.Fatalf("PredictionSourceModes() = %v", got)
 	}
 	if got := cycle.AccountsForSource(domain.MarketSourceKalshi); len(got) != 1 || got[0].ExecutionAccountID != "kalshi:main" {
 		t.Fatalf("Kalshi accounts = %#v", got)
@@ -685,7 +685,7 @@ func TestLoadDecisionAccountsDerivesTheProductionTopology(t *testing.T) {
 
 // TestLoadDecisionAccountsPerAccountPredictionModel: a row may name its own
 // prediction model; rows without one keep DECISION_CYCLE_PREDICTION_MODEL_ID,
-// and the source-mode map lists exactly the models the accounts use.
+// each binding also carries its own resolved channel.
 func TestLoadDecisionAccountsPerAccountPredictionModel(t *testing.T) {
 	clearConfigEnvironment(t)
 	setCompleteLiveEnvironment(t)
@@ -708,22 +708,20 @@ func TestLoadDecisionAccountsPerAccountPredictionModel(t *testing.T) {
 		{PredictionModelID: "qwen3.8-27b", PredictionRun: 2, ModelID: "qwen3.8-27b", StrategyID: domain.StrategyIDMultfactorV2, ExecutionAccountID: "wallet-6", MarketSource: domain.MarketSourcePolymarket},
 		{PredictionModelID: "v4.1 flash", PredictionRun: 1, ModelID: "v4.1 flash", StrategyID: domain.StrategyIDMultfactorV2, ExecutionAccountID: "wallet-7", MarketSource: domain.MarketSourcePolymarket},
 	}
+	for i := range want {
+		want[i].PredictionSourceMode = domain.PredictionSourceModeSandbox
+	}
 	if got := cycle.Bindings(); fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Fatalf("Bindings() =\n%#v\nwant\n%#v", got, want)
 	}
-	modes := cycle.PredictionSourceModes()
-	if len(modes) != 2 || modes["v4.1 flash"] != domain.PredictionSourceModeSandbox || modes["qwen3.8-27b"] != domain.PredictionSourceModeSandbox {
-		t.Fatalf("PredictionSourceModes() = %v", modes)
-	}
-
 	// Every account on another model: the unused default is not a configured model.
 	t.Setenv("DECISION_CYCLE_ACCOUNTS_JSON", `[{"execution_account_id":"wallet-6","market_source":"POLYMARKET","prediction_model_id":"qwen3.8-27b","strategy_id":"multfactor_v2","mode":"ACTIVE"}]`)
 	config, err = Load()
 	if err != nil {
 		t.Fatalf("Load() error = %v", err)
 	}
-	if modes := config.DecisionCycle.PredictionSourceModes(); len(modes) != 1 || modes["qwen3.8-27b"] != domain.PredictionSourceModeSandbox {
-		t.Fatalf("PredictionSourceModes() = %v", modes)
+	if got := config.DecisionCycle.Bindings(); len(got) != 1 || got[0].PredictionModelID != "qwen3.8-27b" || got[0].PredictionSourceMode != domain.PredictionSourceModeSandbox {
+		t.Fatalf("Bindings() = %v", got)
 	}
 }
 
@@ -763,7 +761,7 @@ func TestLoadAcceptsDirectPredictionSourceAndAnyModelName(t *testing.T) {
 		t.Fatalf("decision cycle = %#v", config.DecisionCycle)
 	}
 	for _, binding := range config.DecisionCycle.Bindings() {
-		if binding.ModelID != "kimi-k2" || binding.PredictionModelID != "kimi-k2" {
+		if binding.ModelID != "kimi-k2" || binding.PredictionModelID != "kimi-k2" || binding.PredictionSourceMode != domain.PredictionSourceModeDirect {
 			t.Fatalf("binding model = %#v", binding)
 		}
 	}
@@ -1006,5 +1004,33 @@ func TestLoadKalshiReadAPIURLs(t *testing.T) {
 		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "KALSHI_READ_API_URLS") {
 			t.Fatalf("KALSHI_READ_API_URLS=%q error = %v", invalid, err)
 		}
+	}
+}
+
+func TestDecisionAccountPredictionChannelOverrides(t *testing.T) {
+	clearConfigEnvironment(t)
+	setCompleteLiveEnvironment(t)
+	setCompleteDecisionCycleEnvironment(t)
+	t.Setenv("DECISION_CYCLE_PREDICTION_MODEL_ID", "v4.1 flash")
+	const rows = `[
+		{"execution_account_id":"wallet-8","market_source":"POLYMARKET","strategy_id":"brier_mid_edge_once","mode":"ACTIVE"},
+		{"execution_account_id":"wallet-9","market_source":"POLYMARKET","prediction_model_id":"qwen3.8-27b","strategy_id":"brier_mid_edge_once","mode":"ACTIVE"},
+		{"execution_account_id":"wallet-2","market_source":"POLYMARKET","prediction_model_id":"Astra 6.3 Persistent","prediction_source_mode":" direct ","prediction_run":1,"strategy_id":"brier_mid_edge_once","mode":"PAUSED"},
+		{"execution_account_id":"wallet-3","market_source":"POLYMARKET","prediction_model_id":"v4.1 flash","prediction_source_mode":"DIRECT","prediction_run":1,"strategy_id":"brier_mid_edge_once","mode":"PAUSED"}
+	]`
+	t.Setenv("DECISION_CYCLE_ACCOUNTS_JSON", rows)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bindings := cfg.DecisionCycle.Bindings()
+	if len(bindings) != 4 || bindings[0].PredictionModelID != "v4.1 flash" || bindings[3].PredictionModelID != bindings[0].PredictionModelID ||
+		bindings[0].PredictionSourceMode != domain.PredictionSourceModeSandbox || bindings[1].PredictionSourceMode != domain.PredictionSourceModeSandbox ||
+		bindings[2].PredictionSourceMode != domain.PredictionSourceModeDirect || bindings[3].PredictionSourceMode != domain.PredictionSourceModeDirect {
+		t.Fatalf("source routes = %#v", bindings)
+	}
+	t.Setenv("DECISION_CYCLE_ACCOUNTS_JSON", strings.Replace(rows, " direct ", "online", 1))
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "prediction_source_mode") {
+		t.Fatalf("invalid source accepted: %v", err)
 	}
 }

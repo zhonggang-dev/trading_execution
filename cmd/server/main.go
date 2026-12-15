@@ -324,7 +324,7 @@ func consoleV2RuntimeConfig(cfg config.Config, live *liveRuntime, startedAt time
 		bindings = append(bindings, consolev2.Binding{
 			PredictionModelID: binding.PredictionModelID, PredictionRun: binding.PredictionRun,
 			ModelID: binding.ModelID, StrategyID: binding.StrategyID,
-			ExecutionAccountID: binding.ExecutionAccountID, SourceMode: string(cfg.DecisionCycle.PredictionSourceMode),
+			ExecutionAccountID: binding.ExecutionAccountID, SourceMode: string(binding.PredictionSourceMode),
 			MarketSource: string(binding.MarketSource), Mode: accountModes[binding.ExecutionAccountID],
 		})
 	}

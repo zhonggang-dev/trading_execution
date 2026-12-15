@@ -111,7 +111,9 @@ type Params struct {
 	// venue (MarketSource) and only receives that venue's predictions and lots.
 	// The order is the execution order inside each venue, and the first active
 	// account of a (venue, strategy) group is that group's leader.
-	Bindings              []domain.StrategyExecutionBinding
+	Bindings []domain.StrategyExecutionBinding
+	// Optional defaults for legacy in-process callers. Configured accounts
+	// supply their trusted channel directly on each binding.
 	PredictionSourceModes map[string]domain.PredictionSourceMode
 	Venue                 string
 	PredictionLookback    time.Duration
@@ -167,7 +169,7 @@ type Service struct {
 	routeInputPolicy             RouteInputPolicy
 	requireCompleteModelCoverage bool
 	bindings                     []domain.StrategyExecutionBinding
-	predictionSourceModes        map[string]domain.PredictionSourceMode
+	selectionBindings            []domain.StrategyExecutionBinding
 	activeBindings               []domain.StrategyExecutionBinding
 	// strategyBindings are the active bindings that still call the strategy;
 	// strategyEntryEnabledBindings additionally may emit BUY intents. Their
@@ -235,7 +237,7 @@ type BindingRunResult struct {
 	// StrategyTimedOut marks an account whose own strategy call budget expired.
 	StrategyTimedOut bool
 	// LeaderGated counts the BUY predictions held back this cycle because the
-	// group leader's prediction of the same Sandbox had not arrived.
+	// group leader's matching prediction was absent or ambiguous.
 	LeaderGated int
 	// FailureStage names where a failed account stopped (FailureStage*).
 	FailureStage           string
@@ -292,8 +294,7 @@ func New(params Params) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
-	predictionSourceModes, err := normalizePredictionSourceModes(bindings, params.PredictionSourceModes)
-	if err != nil {
+	if err := resolvePredictionSourceModes(bindings, params.PredictionSourceModes); err != nil {
 		return nil, err
 	}
 	disabledAccounts, disabledAccountSet, err := normalizeBoundAccounts(
@@ -391,7 +392,7 @@ func New(params Params) (*Service, error) {
 		routeInputPolicy:                 params.RouteInputPolicy,
 		requireCompleteModelCoverage:     params.RequireCompleteModelCoverage,
 		bindings:                         bindings,
-		predictionSourceModes:            predictionSourceModes,
+		selectionBindings:                selectionBindings,
 		activeBindings:                   activeBindings,
 		strategyBindings:                 strategyBindings,
 		strategyEntryEnabledBindings:     strategyEntryEnabledBindings,
@@ -618,7 +619,6 @@ func (service *Service) runAccount(
 			"decision_at", cycle.decisionAt, "execution_account_id", binding.ExecutionAccountID,
 			"cycle_id", stored.CycleID, "input_id", stored.InputID)
 		params.storedRequest = &stored
-		params.predictions, params.positions = stored.Predictions, stored.Positions
 		run.PredictionCount, run.PositionCount = len(stored.Predictions), len(stored.Positions)
 		// An input frozen while the prediction source was down stays exit-only
 		// with the same reason, so its stored output replays unchanged.
@@ -822,7 +822,7 @@ func (service *Service) runBinding(ctx context.Context, params runBindingParams)
 		}).Build()
 	}
 	run := BindingRunResult{
-		Context: params.binding, PredictionCount: len(params.predictions), PositionCount: len(params.positions),
+		Context: params.binding, PredictionCount: len(request.Predictions), PositionCount: len(request.Positions),
 		OrderSubmissionEnabled: params.submitEnabled,
 		EntrySubmissionEnabled: params.allowEntries, EntryBlockReason: params.entryBlockReason, Request: request,
 	}
@@ -840,6 +840,31 @@ func (service *Service) runBinding(ctx context.Context, params runBindingParams)
 	if err := validateClaimedInput(request, proposedCycleID, params.binding, params.decisionAt); err != nil {
 		run.FailureStage = FailureStageInput
 		return run, err
+	}
+	// A frozen input is immutable, but it is not an entry authorization.
+	// Compare the final claim against this cycle's account- and leader-filtered
+	// predictions. Run/generation are absent on the strategy wire, so use the
+	// exact upstream prediction identity, never model name alone.
+	if len(request.Predictions) > 0 && !sameAdmittedPredictions(request.Predictions, params.predictions) {
+		params.allowEntries = false
+		if params.entryBlockReason == "" {
+			params.entryBlockReason = domain.StrategyEntryBlockIncompleteModelCoverage
+		}
+		run.EntrySubmissionEnabled, run.EntryBlockReason = false, params.entryBlockReason
+		done, err := service.recorder.HasOutput(ctx, request.CycleID, request.InputID)
+		if err != nil {
+			run.FailureStage = FailureStageInput
+			return run, fmt.Errorf("check frozen strategy output: %w", err)
+		}
+		service.log().Warn("frozen strategy predictions no longer admitted", "cycle_id", request.CycleID, "output_recorded", done)
+		if done || len(request.Positions) == 0 {
+			// Already recorded intents were handled by recovery. Never re-run
+			// a mismatched BUY-only request or replace a finalized output.
+			run.NotRun = true
+			return run, nil
+		}
+		// An unfinished request with lots still evaluates exits. The existing
+		// entry policy suppresses every BUY before any intent can be recorded.
 	}
 	// The strategy call has its own budget, capped by the cycle's remaining
 	// time: a stuck call fails this account, not the accounts after it.
@@ -1473,84 +1498,54 @@ func configuredPredictionModels(bindings []domain.StrategyExecutionBinding) []st
 	return result
 }
 
-// selectAvailablePredictions first enforces each model's configured result
-// channel, then applies freshness and deterministic PIT selection. A result
-// from the other channel can never shadow or satisfy the configured source.
-func selectAvailablePredictions(
-	predictions []domain.Prediction,
-	modelIDs []string,
-	sourceModes map[string]domain.PredictionSourceMode,
-	freshAfter time.Time,
-) ([]domain.Prediction, error) {
-	fresh, err := filterAvailablePredictions(predictions, modelIDs, sourceModes, freshAfter)
-	if err != nil {
-		return nil, err
-	}
-	return domain.SelectEffectivePredictions(fresh, modelIDs)
-}
-
-// filterAvailablePredictions keeps the predictions of the configured models
-// that come from their configured result channel and are fresh, before any
-// revision is chosen.
-func filterAvailablePredictions(
-	predictions []domain.Prediction,
-	modelIDs []string,
-	sourceModes map[string]domain.PredictionSourceMode,
-	freshAfter time.Time,
-) ([]domain.Prediction, error) {
-	configuredModes := make(map[string]domain.PredictionSourceMode, len(modelIDs))
-	for _, rawModelID := range modelIDs {
-		modelID := strings.TrimSpace(rawModelID)
-		mode, exists := sourceModes[modelID]
-		if !exists {
-			return nil, fmt.Errorf("prediction source mode is missing for configured model %q", modelID)
+// filterAvailablePredictions checks account routes before selecting a revision.
+// One model/run may be in use on both channels in the same cycle.
+func filterAvailablePredictions(predictions []domain.Prediction, bindings []domain.StrategyExecutionBinding, freshAfter time.Time) ([]domain.Prediction, error) {
+	for _, b := range bindings {
+		if !b.PredictionSourceMode.Valid() {
+			return nil, fmt.Errorf("invalid prediction source mode %q for account %q", b.PredictionSourceMode, b.ExecutionAccountID)
 		}
-		if !mode.Valid() {
-			return nil, fmt.Errorf("prediction source mode for configured model %q is unknown: %q", modelID, mode)
-		}
-		configuredModes[modelID] = mode
 	}
 	fresh := make([]domain.Prediction, 0, len(predictions))
-	for _, prediction := range predictions {
-		mode, configured := configuredModes[strings.TrimSpace(prediction.Model.Name)]
-		if !configured {
+	for _, p := range predictions {
+		if p.PredictionAsOf.Before(freshAfter) || p.CompletedAt.Before(freshAfter) {
 			continue
 		}
-		hasSandboxID := strings.TrimSpace(prediction.SandboxID) != ""
-		if (mode == domain.PredictionSourceModeDirect && hasSandboxID) ||
-			(mode == domain.PredictionSourceModeSandbox && !hasSandboxID) {
-			continue
+		for _, b := range bindings {
+			if b.SelectsPrediction(p) {
+				fresh = append(fresh, p)
+				break
+			}
 		}
-		if prediction.PredictionAsOf.Before(freshAfter) || prediction.CompletedAt.Before(freshAfter) {
-			continue
-		}
-		fresh = append(fresh, prediction)
 	}
 	return fresh, nil
 }
 
-func normalizePredictionSourceModes(
-	bindings []domain.StrategyExecutionBinding,
-	modes map[string]domain.PredictionSourceMode,
-) (map[string]domain.PredictionSourceMode, error) {
-	configured := configuredPredictionModels(bindings)
-	result := make(map[string]domain.PredictionSourceMode, len(configured))
-	for _, modelID := range configured {
-		mode, exists := modes[modelID]
-		if !exists {
-			return nil, fmt.Errorf("prediction source mode is missing for configured model %q", modelID)
+// Resolve legacy defaults once, on the normalized copy. Selection and
+// leader matching always consult the binding, never a model-only map.
+func resolvePredictionSourceModes(bindings []domain.StrategyExecutionBinding, defaults map[string]domain.PredictionSourceMode) error {
+	configured := make(map[string]bool)
+	for i, b := range bindings {
+		modelID := b.PredictionModelID
+		configured[modelID] = true
+		mode := b.PredictionSourceMode
+		if mode == "" {
+			mode = defaults[modelID]
+		}
+		if mode == "" {
+			return fmt.Errorf("prediction source mode is missing for configured model %q", modelID)
 		}
 		if !mode.Valid() {
-			return nil, fmt.Errorf("prediction source mode for configured model %q is unknown: %q", modelID, mode)
+			return fmt.Errorf("prediction source mode for configured model %q is unknown: %q", modelID, mode)
 		}
-		result[modelID] = mode
+		bindings[i].PredictionSourceMode = mode
 	}
-	for modelID := range modes {
-		if _, exists := result[modelID]; !exists {
-			return nil, fmt.Errorf("prediction source mode is configured for unknown model %q", modelID)
+	for modelID := range defaults {
+		if !configured[modelID] {
+			return fmt.Errorf("prediction source mode is configured for unknown model %q", modelID)
 		}
 	}
-	return result, nil
+	return nil
 }
 
 // predictionsForBinding 选择该账户的上游预测模型和预测序号、且属于该账户平台的 Market，
@@ -1733,6 +1728,22 @@ func failClosedInvalidMinimumOrderSize(book domain.OrderBookSnapshot) domain.Ord
 	book.Asks = []domain.PriceLevel{}
 	book.ErrorCode = "INVALID_MIN_ORDER_SIZE"
 	return book
+}
+
+func sameAdmittedPredictions(frozen, admitted []domain.Prediction) bool {
+	if len(frozen) != len(admitted) {
+		return false
+	}
+	// The request builder preserves deterministic PIT order. No fallback to
+	// a newer revision, a different run, or another channel is allowed.
+	return slices.EqualFunc(frozen, admitted, func(a, b domain.Prediction) bool {
+		return a.PredictionID == b.PredictionID && a.SourceJobID == b.SourceJobID && a.SandboxID == b.SandboxID &&
+			a.Model == b.Model && a.MarketSource.Normalize() == b.MarketSource.Normalize() &&
+			a.MarketID == b.MarketID && a.ConditionID == b.ConditionID && a.NegRisk == b.NegRisk &&
+			a.PredictionAsOf.Equal(b.PredictionAsOf) && slices.Equal(a.Outcomes, b.Outcomes) &&
+			(a.PredictionRun == 0 || a.EffectiveRun() == b.EffectiveRun()) &&
+			(a.GenerationID == 0 || a.GenerationID == b.GenerationID)
+	})
 }
 
 // validateClaimedInput 校验 Claimed Input 的字段和业务约束。

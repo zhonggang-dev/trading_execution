@@ -122,6 +122,14 @@ func (recorder *DecisionRecorder) loadInput(ctx context.Context, cycleID string)
 	return request, nil
 }
 
+// HasOutput distinguishes an unfinished, frozen input from an immutable
+// completed decision when a replay no longer admits its original predictions.
+func (recorder *DecisionRecorder) HasOutput(ctx context.Context, cycleID, inputID string) (bool, error) {
+	var done bool
+	err := recorder.db.QueryRowContext(ctx, `SELECT output_payload IS NOT NULL FROM strategy_decision_runs WHERE cycle_id=$1 AND input_id=$2`, cycleID, inputID).Scan(&done)
+	return done, err
+}
+
 // ClaimOutput locks the input row and stores the first exact algorithm output.
 // Later retries can replay only a byte-equivalent structured response.
 func (recorder *DecisionRecorder) ClaimOutput(

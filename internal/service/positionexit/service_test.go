@@ -621,7 +621,7 @@ func TestPredictionsForExitBindingSelectsOnlyItsRun(t *testing.T) {
 	second := first
 	second.PredictionID, second.PredictionRun = "run-2", 2
 	binding := domain.StrategyExecutionBinding{
-		PredictionModelID: "flash", PredictionRun: 2, ModelID: "logical", StrategyID: "brier_mid_edge_once", ExecutionAccountID: "wallet-2",
+		PredictionModelID: "flash", PredictionSourceMode: domain.PredictionSourceModeDirect, PredictionRun: 2, ModelID: "logical", StrategyID: "brier_mid_edge_once", ExecutionAccountID: "wallet-2",
 	}
 	selected := predictionsForExitBinding([]domain.Prediction{first, second}, binding)
 	if len(selected) != 1 || selected[0].PredictionID != "run-2" || selected[0].Model.Name != "logical" {
@@ -629,5 +629,31 @@ func TestPredictionsForExitBindingSelectsOnlyItsRun(t *testing.T) {
 	}
 	if selected := predictionsForExitBinding([]domain.Prediction{first}, binding); len(selected) != 0 {
 		t.Fatalf("selected = %#v, want no substitute for the missing run", selected)
+	}
+}
+
+func TestExitsSelectSameModelAndRunByAccountChannel(t *testing.T) {
+	f := newFixture(t)
+	b := f.params().Bindings[0]
+	b.PredictionSourceMode = domain.PredictionSourceModeDirect
+	other := b
+	other.ExecutionAccountID = "wallet-8"
+	other.PredictionSourceMode = domain.PredictionSourceModeSandbox
+	routes, err := normalizeBindings([]domain.StrategyExecutionBinding{b, other})
+	if err != nil {
+		t.Fatal(err)
+	}
+	direct := f.predictionSource.snapshot.Predictions[0]
+	sandbox := direct
+	sandbox.PredictionID, sandbox.SandboxID = "pred-sandbox", "sandbox"
+	selected, err := domain.SelectEffectivePredictions(predictionsForExitRoutes([]domain.Prediction{sandbox, direct}, routes), predictionModelsForExitBindings(routes))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, route := range routes {
+		got := predictionsForExitBinding(selected, route)
+		if len(got) != 1 || got[0].SourceMode() != route.PredictionSourceMode {
+			t.Fatalf("wrong exit predictions: %v", got)
+		}
 	}
 }

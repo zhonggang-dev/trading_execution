@@ -49,6 +49,11 @@ func (recorder *replayDecisionRecorder) FindInput(_ context.Context, cycleID str
 	return stored, found, nil
 }
 
+func (recorder *replayDecisionRecorder) HasOutput(_ context.Context, cycleID, inputID string) (bool, error) {
+	out, found := recorder.outputs[cycleID]
+	return found && out.InputID == inputID, nil
+}
+
 // ClaimOutput 幂等保存同一决策周期首次通过校验的算法输出。
 func (recorder *replayDecisionRecorder) ClaimOutput(_ context.Context, response domain.StrategyDecisionResponse, intents []domain.OrderIntent, submissionEnabled bool) (domain.StrategyDecisionResponse, bool, error) {
 	if stored, ok := recorder.outputs[response.CycleID]; ok {
