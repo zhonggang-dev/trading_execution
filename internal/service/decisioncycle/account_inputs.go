@@ -16,11 +16,14 @@ import (
 // accountInput is one account's frozen strategy input for a cycle. A failed
 // account keeps its failure and is never sent to the strategy. targets are
 // exactly the books this account captures before its strategy call: its
-// eligible predictions plus its lots.
+// predictions (after the leader gate) plus its lots.
 type accountInput struct {
 	predictions []domain.Prediction
 	positions   []domain.StrategyPositionLot
 	targets     []domain.BookTarget
+	// leaderGated counts the predictions held back because the leader's
+	// matching prediction is absent or lacks unique round provenance.
+	leaderGated int
 	failure     *accountFailure
 }
 
@@ -30,10 +33,14 @@ type accountFailure struct {
 }
 
 // cyclePredictions is the prediction input of a cycle. unavailable is set
-// (and selected is empty) when the prediction source was unavailable.
+// (and selected is empty) when the prediction source was unavailable. fresh
+// holds every fresh prediction of the configured models before the latest
+// revision per (market, model, run) is chosen; the leader gate uses it to see
+// whether a matching leader prediction has arrived at all.
 type cyclePredictions struct {
 	snapshotID  string
 	selected    []domain.Prediction
+	fresh       []domain.Prediction
 	unavailable error
 }
 
@@ -75,19 +82,19 @@ func (service *Service) loadPredictions(ctx context.Context, decisionAt time.Tim
 		return cyclePredictions{}, fmt.Errorf("validate prediction snapshot: %w", err)
 	}
 	fresh, err := filterAvailablePredictions(
-		snapshot.Predictions, service.strategyEntryEnabledBindings, decisionAt.Add(-service.predictionLookback),
+		snapshot.Predictions, service.selectionBindings, decisionAt.Add(-service.predictionLookback),
 	)
 	if err != nil {
 		return cyclePredictions{}, err
 	}
-	selected, held, err := selectRoutedPredictions(fresh, service.predictionModels, service.strategyEntryEnabledBindings)
+	selected, held, err := selectRoutedPredictions(fresh, service.predictionModels, service.selectionBindings, service.leaders)
 	if err != nil {
 		return cyclePredictions{}, err
 	}
 	for _, p := range held {
-		service.log().Warn("cross-source prediction condition mismatch", "prediction_id", p.PredictionID, "generation_id", p.GenerationID, "market_id", p.MarketID)
+		service.log().Warn("cross-source follower condition mismatch", "prediction_id", p.PredictionID, "generation_id", p.GenerationID, "market_id", p.MarketID)
 	}
-	return cyclePredictions{snapshotID: snapshot.SnapshotID, selected: selected}, nil
+	return cyclePredictions{snapshotID: snapshot.SnapshotID, selected: selected, fresh: fresh}, nil
 }
 
 func predictionSourceUnavailable(err error) bool {
@@ -96,7 +103,8 @@ func predictionSourceUnavailable(err error) bool {
 
 // prepareAccountInputs loads and validates each routed strategy account on its
 // own. A failure excludes only that account; an ended cycle context fails the
-// cycle, because cancellation is not bad account data.
+// cycle, because cancellation is not bad account data. A follower's BUY
+// predictions pass the leader gate here, before its book targets are built.
 func (service *Service) prepareAccountInputs(
 	ctx context.Context,
 	decisionAt time.Time,
@@ -104,6 +112,7 @@ func (service *Service) prepareAccountInputs(
 	predictions cyclePredictions,
 ) (map[string]*accountInput, error) {
 	inputs := make(map[string]*accountInput, len(service.strategyBindings))
+	leaderKeys := make(map[string]leaderPredictionIndex)
 	for _, binding := range service.strategyBindings {
 		if _, routed := routedAccounts[binding.ExecutionAccountID]; !routed {
 			continue
@@ -111,6 +120,26 @@ func (service *Service) prepareAccountInputs(
 		input := &accountInput{predictions: make([]domain.Prediction, 0)}
 		if !service.accountEntryDisabled(binding) {
 			input.predictions = predictionsForBinding(predictions.selected, binding)
+		}
+		if leader, follower := service.leaders[binding.ExecutionAccountID]; follower && len(input.predictions) > 0 {
+			keys, cached := leaderKeys[leader.ExecutionAccountID]
+			if !cached {
+				keys = leaderPredictionKeys(predictions.fresh, leader)
+				leaderKeys[leader.ExecutionAccountID] = keys
+			}
+			crossSource := leader.PredictionSourceMode != binding.PredictionSourceMode
+			kept, reasons := keys.gate(input.predictions, crossSource, decisionAt, service.predictionLookback)
+			input.leaderGated = len(input.predictions) - len(kept)
+			input.predictions = kept
+			if input.leaderGated > 0 {
+				service.log().Info("leader_gate_held",
+					"decision_at", decisionAt, "execution_account_id", binding.ExecutionAccountID,
+					"leader_execution_account_id", leader.ExecutionAccountID, "strategy_id", binding.StrategyID,
+					"held", input.leaderGated, "kept", len(input.predictions), "cross_source", crossSource,
+					"missing_generation", reasons.missingGeneration, "ambiguous_generation", reasons.ambiguousGeneration,
+					"condition_mismatch", reasons.conditionMismatch, "waiting", reasons.waiting,
+					"expires_before_next_cycle", reasons.expiresBeforeNextCycle)
+			}
 		}
 		inputs[binding.ExecutionAccountID] = input
 		lots, err := service.loadAccountLots(ctx, decisionAt, binding)
@@ -271,6 +300,97 @@ func venueCaptureFailed(books []domain.OrderBookSnapshot) bool {
 		}
 	}
 	return false
+}
+
+// Same-source followers retain the original Sandbox or DIRECT keys. Across
+// sources, only the original published generation links a task to its peer.
+// Neither as-of time nor the current pool membership can establish this link.
+type roundMarket struct {
+	venue      domain.MarketSource
+	generation int64
+	market     string
+}
+
+func roundMarketOf(p domain.Prediction) roundMarket {
+	return roundMarket{p.MarketSource.Normalize(), p.GenerationID, strings.TrimSpace(p.MarketID)}
+}
+
+type leaderPredictionIndex struct {
+	sameSource map[string]struct{}
+	// Empty condition marks multiple fresh leader results for one round/market.
+	rounds map[roundMarket]string
+}
+
+func leaderPredictionKeys(fresh []domain.Prediction, leader domain.StrategyExecutionBinding) leaderPredictionIndex {
+	keys := leaderPredictionIndex{sameSource: make(map[string]struct{}), rounds: make(map[roundMarket]string)}
+	venue := leader.MarketSource.Normalize()
+	for _, prediction := range fresh {
+		if prediction.MarketSource.Normalize() != venue || !leader.SelectsPrediction(prediction) {
+			continue
+		}
+		keys.sameSource[leaderGateKey(prediction)] = struct{}{}
+		if prediction.GenerationID > 0 {
+			key := roundMarketOf(prediction)
+			if _, exists := keys.rounds[key]; exists {
+				keys.rounds[key] = ""
+			} else {
+				keys.rounds[key] = strings.TrimSpace(prediction.ConditionID)
+			}
+		}
+	}
+	return keys
+}
+
+type leaderHolds struct {
+	missingGeneration, ambiguousGeneration, conditionMismatch, waiting int
+	expiresBeforeNextCycle                                             int
+}
+
+// gate keeps only BUY inputs with matching leader evidence. Holds count as
+// delivered for coverage and never remove a position from exit evaluation.
+func (keys leaderPredictionIndex) gate(predictions []domain.Prediction, crossSource bool, decisionAt time.Time, lookback time.Duration) ([]domain.Prediction, leaderHolds) {
+	kept := make([]domain.Prediction, 0, len(predictions))
+	var holds leaderHolds
+	nextCutoff := decisionAt.Add(decisionInterval - lookback)
+	for _, p := range predictions {
+		if !crossSource {
+			if _, arrived := keys.sameSource[leaderGateKey(p)]; arrived {
+				kept = append(kept, p)
+				continue
+			}
+			holds.waiting++
+		} else {
+			condition, arrived := keys.rounds[roundMarketOf(p)]
+			switch {
+			case p.GenerationID <= 0:
+				holds.missingGeneration++
+			case !arrived:
+				holds.waiting++
+			case condition == "":
+				holds.ambiguousGeneration++
+			case condition != strings.TrimSpace(p.ConditionID):
+				holds.conditionMismatch++
+			default:
+				kept = append(kept, p)
+				continue
+			}
+		}
+		if p.PredictionAsOf.Before(nextCutoff) {
+			holds.expiresBeforeNextCycle++
+		}
+	}
+	return kept, holds
+}
+
+// leaderGateKey identifies one prediction target across models and runs: the
+// Sandbox, or for a DIRECT prediction without a Sandbox the market and its
+// prediction_as_of.
+func leaderGateKey(prediction domain.Prediction) string {
+	if sandboxID := strings.TrimSpace(prediction.SandboxID); sandboxID != "" {
+		return "sandbox\x00" + sandboxID + "\x00" + strings.TrimSpace(prediction.MarketID)
+	}
+	return "direct\x00" + strings.TrimSpace(prediction.MarketID) + "\x00" +
+		prediction.PredictionAsOf.UTC().Format(time.RFC3339Nano)
 }
 
 func sortedMarketSources(sources map[domain.MarketSource]struct{}) []domain.MarketSource {

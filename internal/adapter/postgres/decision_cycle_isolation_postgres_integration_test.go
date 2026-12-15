@@ -481,3 +481,55 @@ func TestDecisionCycleIsolationFrozenEmptyInputPostgresIntegration(t *testing.T)
 		t.Fatalf("blocked=%d BUY=%d", blocked, buys)
 	}
 }
+
+// Bare and held forecasts both yield an empty strategy request, but the
+// coverage reason differs. A replay must not rewrite the finalized output.
+func TestDecisionCycleIsolationLeaderCoverageReplayPostgresIntegration(t *testing.T) {
+	for _, initialHeld := range []bool{true, false} {
+		t.Run(fmt.Sprintf("initialHeld=%t", initialHeld), func(t *testing.T) {
+			f := newIsolationPGFixture(t)
+			recorder, err := NewOrderBookSnapshotRecorder(f.db, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			service, err := decisioncycle.New(decisioncycle.Params{
+				PredictionSource: f.predictions, PositionSource: isolationPGPositions{}, OrderBookSource: isolationPGBooks{},
+				SnapshotRecorder: recorder, Strategy: f.strategy, Recorder: f.recorder, Venue: "polymarket-paper",
+				RequireCompleteModelCoverage: true, SubmitEnabled: false,
+				Bindings: []domain.StrategyExecutionBinding{
+					{ModelID: "model-a", StrategyID: "brier_mid_edge_once", ExecutionAccountID: "wallet-8", PredictionSourceMode: domain.PredictionSourceModeSandbox},
+					{ModelID: "model-a", StrategyID: "brier_mid_edge_once", ExecutionAccountID: "wallet-3", PredictionSourceMode: domain.PredictionSourceModeDirect},
+				},
+				Now: func() time.Time { return isolationPGDecisionAt.Add(20 * time.Second) },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var frozen string
+			for i, held := range []bool{initialHeld, !initialHeld} {
+				f.predictions.snapshot = isolationPGSnapshot()
+				if !held {
+					f.predictions.snapshot.Predictions = nil
+					f.predictions.snapshot.ExpectedPredictions = nil
+				}
+				got, err := service.Run(t.Context(), isolationPGDecisionAt)
+				if err != nil {
+					t.Fatal(err)
+				}
+				r := got.Runs[1]
+				if len(r.Request.Predictions) != 0 || len(r.Intents) != 0 || r.OrderSubmissionEnabled || (r.LeaderGated == 1) != held {
+					t.Fatalf("unexpected run: %+v", r)
+				}
+				var stored string
+				if err := f.db.QueryRow("SELECT output_payload::text FROM strategy_decision_runs WHERE execution_account_id='wallet-3'").Scan(&stored); err != nil {
+					t.Fatal(err)
+				}
+				if i == 0 {
+					frozen = stored
+				} else if stored != frozen || r.EntrySubmissionEnabled {
+					t.Fatal("replayed empty request changed completed output or reopened entries")
+				}
+			}
+		})
+	}
+}
