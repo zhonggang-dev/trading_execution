@@ -462,3 +462,32 @@ func TestExchangeV3BuySettlesUsingEventCashAndFee(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestOrderFilledMicroFees(t *testing.T) {
+	for _, tt := range []struct {
+		side                domain.Side
+		shares, price       domain.Decimal
+		maker, taker, units string
+		fee                 domain.Decimal
+	}{
+		{domain.SideSell, "5", "0.995", "5000000", "4975000", "248", "0.000248"},
+		{domain.SideBuy, "13", "0.75", "9750000", "13000000", "24375", "0.024375"},
+		{domain.SideBuy, "19", "0.78", "14820000", "19000000", "32604", "0.032604"},
+	} {
+		fill := feeEvidenceFill(domain.LiquidityRoleTaker)
+		fill.Side, fill.Shares, fill.Price = tt.side, tt.shares, tt.price
+		e := feeEvidence()
+		e.Side, e.MakerAmountBaseUnits, e.TakerAmountBaseUnits, e.TotalFeeBaseUnits = tt.side, tt.maker, tt.taker, tt.units
+		apply := func() (domain.Fill, error) {
+			return applyFillFeeEvidence(fill, marketFeeSchedule{Rate: "0.01", Exponent: "1", TakerOnly: true}, e, "0.001", e.ExchangeAddress, e.MakerAddress, zeroBytes32)
+		}
+		got, err := apply()
+		if err != nil || !got.PlatformFee.Equal(tt.fee) || !got.TotalFee.Equal(tt.fee) {
+			t.Errorf("fee %s: got %s, %v", tt.units, got.TotalFee, err)
+		}
+		e.TotalFeeBaseUnits = tt.units[:len(tt.units)-1] + "9"
+		if _, err := apply(); err == nil {
+			t.Errorf("wrong fee %s accepted", e.TotalFeeBaseUnits)
+		}
+	}
+}

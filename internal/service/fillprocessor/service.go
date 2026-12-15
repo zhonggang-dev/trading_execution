@@ -15,8 +15,6 @@ import (
 	"github.com/UniPat-AI/trading_execution/internal/port"
 )
 
-const feeScale = 5
-
 // Params 表示后端使用的 Params 类型。
 type Params struct {
 	Orders port.OrderRepository
@@ -218,7 +216,11 @@ func calculateMoney(fill domain.Fill) (domain.Fill, error) {
 			return domain.Fill{}, fmt.Errorf("V2 maker fill cannot contain a platform fee")
 		}
 	} else if fill.FeeSource == domain.FeeSourcePolygonV2OrderFilled {
-		expected, err := expectedV2PlatformFee(shares, price, fill.PlatformFeeRate, fill.FeeExponent)
+		scale := domain.PolygonFeeScale(fill.PlatformFee)
+		if scale == 6 && (fill.SettlementEvidence == nil || fill.SettlementEvidence.CollateralDecimals != 6) {
+			return domain.Fill{}, fmt.Errorf("six-place platform fee requires pUSD settlement evidence")
+		}
+		expected, err := expectedV2PlatformFee(shares, price, fill.PlatformFeeRate, fill.FeeExponent, scale)
 		if err != nil {
 			return domain.Fill{}, err
 		}
@@ -278,6 +280,7 @@ func expectedV2PlatformFee(
 	price *big.Rat,
 	platformFeeRate domain.Decimal,
 	feeExponent domain.Decimal,
+	feeScale int,
 ) (domain.Decimal, error) {
 	rate, err := decimalRat(platformFeeRate)
 	if err != nil || rate.Sign() < 0 {

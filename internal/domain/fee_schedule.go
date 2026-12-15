@@ -180,3 +180,13 @@ func ratDecimalRoundedUp(value *big.Rat, maxScale int) Decimal {
 	}
 	return Decimal(result)
 }
+
+// PolygonFeeScale preserves historical five-place truncation. Some OrderFilled
+// events settle to individual pUSD base units. For those, require an exact
+// six-place curve match. Never infer a tolerance from the reported fee.
+func PolygonFeeScale(platformFee Decimal) int {
+	if platformFee.Scale() > 5 {
+		return 6
+	}
+	return 5
+}
