@@ -6,47 +6,18 @@ import (
 	"github.com/UniPat-AI/trading_execution/internal/domain"
 )
 
-type roundMarket struct {
-	venue      domain.MarketSource
-	generation int64
-	market     string
-}
-
-func roundMarketOf(p domain.Prediction) roundMarket {
-	return roundMarket{p.MarketSource.Normalize(), p.GenerationID, strings.TrimSpace(p.MarketID)}
-}
-
-// No sibling result is required. Only if the snapshot already failed identity
-// validation, isolate a conflicting Direct condition backed by unambiguous
-// Sandbox evidence from the same strategy, venue, market and original round.
-// Preserve all other validation errors and never fall back to an older row.
+// selectRoutedPredictions keeps the normal snapshot validator as the authority.
+// On a conflict only, a unique leader of the exact original generation can
+// disqualify a cross-source follower with a different condition. Select the
+// latest revision first so an older, matching revision never takes its place.
+// A row shared with any other route must satisfy the global validator.
 func selectRoutedPredictions(
 	fresh []domain.Prediction, models []string, bindings []domain.StrategyExecutionBinding,
+	leaders map[string]domain.StrategyExecutionBinding,
 ) ([]domain.Prediction, []domain.Prediction, error) {
 	selected, err := domain.SelectEffectivePredictions(fresh, models)
-	if err == nil {
-		return selected, nil, nil
-	}
-	type strategyRound struct {
-		strategy string
-		roundMarket
-	}
-	conditions := make(map[strategyRound]string)
-	for _, p := range fresh {
-		if p.GenerationID <= 0 || p.SourceMode() != domain.PredictionSourceModeSandbox {
-			continue
-		}
-		for _, b := range bindings {
-			if !b.SelectsPrediction(p) {
-				continue
-			}
-			k := strategyRound{b.StrategyID, roundMarketOf(p)}
-			condition := strings.TrimSpace(p.ConditionID)
-			if prev, ok := conditions[k]; ok && prev != condition {
-				condition = ""
-			}
-			conditions[k] = condition
-		}
+	if err == nil || len(leaders) == 0 {
+		return selected, nil, err
 	}
 	keep := map[string]bool{}
 	var latest []domain.Prediction
@@ -61,12 +32,17 @@ func selectRoutedPredictions(
 		if routeErr != nil {
 			return nil, nil, err
 		}
+		leader, follows := leaders[b.ExecutionAccountID]
+		var keys leaderPredictionIndex
+		if follows && leader.PredictionSourceMode != b.PredictionSourceMode {
+			keys = leaderPredictionKeys(fresh, leader)
+		}
 		for _, p := range rows {
 			if _, seen := keep[p.PredictionID]; !seen {
 				latest = append(latest, p)
 			}
-			condition := conditions[strategyRound{b.StrategyID, roundMarketOf(p)}]
-			keep[p.PredictionID] = keep[p.PredictionID] || p.SourceMode() != domain.PredictionSourceModeDirect || condition == "" || condition == strings.TrimSpace(p.ConditionID)
+			condition := keys.rounds[roundMarketOf(p)]
+			keep[p.PredictionID] = keep[p.PredictionID] || condition == "" || condition == strings.TrimSpace(p.ConditionID)
 		}
 	}
 	var accepted, held []domain.Prediction

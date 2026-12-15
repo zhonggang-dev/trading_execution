@@ -123,8 +123,8 @@ revision 不会覆盖正确来源。候选结果要求 `prediction_as_of` 和 `c
 SELL exit（例如某轮没有 Kalshi 预测，只有 `kalshi:main` 进入 sell-only）。
 Order submission 打开时该覆盖开关是强制项。
 发往 Python 前已确保 `prediction.model.name == context.model_id`。不同账户可使用同一条预测，分别冻结各自盘口，每户都有自己的 `strategy_id`、`execution_account_id`、`cycle_id` 和 `input_id`。
-平台内按账户配置顺序逐户获取盘口和执行。每户只需自己的有效预测，无需等待其他账户的同题结果。
-不同来源、不同预测序号独立选择。原始轮次用于已发现的身份冲突核对，不要求其他模型同时回传。
+平台内按配置顺序逐户获取盘口和执行。同平台、同策略的首个未隔离账户为先手。后手逐题等待先手的有效预测，无需先手下单或成交。先手暂停或只卖时仍按它的模型和序号判断。后手之间互不等待，持仓退出不受影响。
+同源 Sandbox 匹配 sandbox_id 与市场，同源 Direct 匹配市场与 prediction_as_of。跨源匹配平台、同一已发布的 generation_id、市场和条件，缺失、过期或先手证据不唯一均不放行。放行后每户使用自己的概率。
 恢复已冻结输入时重新核对该账户当轮实际准入的预测身份，避免切换来源后使用旧输入开仓。
 运行日志会逐 binding 记录上游模型和 prediction count，空预测不再与“未调用”混淆。
 `positions` 按开仓批次发送当前账户的全部 OPEN lot，不按 token 聚合；`entry_price` 是开仓成交
