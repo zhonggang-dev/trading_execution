@@ -184,7 +184,11 @@ func TestRequiredPMDoesNotCarryBeyondTheLimitOrWithoutAnAnswer(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if result.Series.Coverage[0].State != "missing" || result.Series.Coverage[0].Reason != "missing_prices" {
+			want := "missing_prices"
+			if name == "too old" {
+				want = h.StalePMAsOf
+			}
+			if result.Series.Coverage[0].State != "missing" || result.Series.Coverage[0].Reason != want {
 				t.Fatalf("coverage = %+v, want a reported gap", result.Series.Coverage)
 			}
 		})

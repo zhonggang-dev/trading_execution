@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"sort"
 	"strconv"
 	"time"
 
@@ -18,12 +19,12 @@ const pmMaxAsOfCarry = 24 * time.Hour
 type pmHistoryPoint struct {
 	Timestamp  int64       `json:"timestamp"`
 	Price      json.Number `json:"price"`
-	Resolution int         `json:"resolution_seconds"`
+	Resolution *int        `json:"resolution_seconds"`
 }
 type pmHistoryEnvelope struct {
 	Data       []pmHistoryPoint `json:"data"`
 	Pagination struct {
-		HasMore bool    `json:"has_more"`
+		HasMore *bool   `json:"has_more"`
 		Next    *string `json:"next_cursor"`
 	} `json:"pagination"`
 }
@@ -35,11 +36,14 @@ func appendPMHistoryPoints(w h.Window, ps []pmHistoryPoint, series *h.Series, bo
 		}
 	}
 	for _, p := range ps {
-		if boundary == nil && p.Resolution == 0 {
+		if p.Resolution == nil {
+			return fmt.Errorf("PM price resolution missing")
+		}
+		if boundary == nil && *p.Resolution == 0 {
 			continue
 		} // resolved window terminals may be clamped into the past
 		price, priceErr := canonicalJSONPrice(p.Price)
-		if priceErr != nil || p.Timestamp <= 0 || p.Resolution < 0 {
+		if priceErr != nil || p.Timestamp <= 0 || *p.Resolution < 0 {
 			return fmt.Errorf("invalid PM historical price")
 		}
 		at := time.Unix(p.Timestamp, 0).UTC()
@@ -47,7 +51,7 @@ func appendPMHistoryPoints(w h.Window, ps []pmHistoryPoint, series *h.Series, bo
 			continue
 		}
 		source := at
-		series.Points = append(series.Points, h.Point{At: at, Price: price, SourceAt: &source, FetchedAt: now, ResolutionSeconds: p.Resolution, Source: "PM_HISTORY"})
+		series.Points = append(series.Points, h.Point{At: at, Price: price, SourceAt: &source, FetchedAt: now, ResolutionSeconds: *p.Resolution, Source: "PM_HISTORY"})
 		if len(ps) > 10000 {
 			return fmt.Errorf("PM history point budget exceeded")
 		}
@@ -67,7 +71,10 @@ func (s *Source) pmHistory(ctx context.Context, w h.Window, series *h.Series) er
 		if e.Data == nil {
 			return fmt.Errorf("PM history omitted data")
 		}
-		if !e.Pagination.HasMore && e.Pagination.Next != nil && *e.Pagination.Next != "" {
+		if e.Pagination.HasMore == nil {
+			return fmt.Errorf("PM history omitted pagination")
+		}
+		if !*e.Pagination.HasMore && e.Pagination.Next != nil && *e.Pagination.Next != "" {
 			return fmt.Errorf("PM history pagination inconsistent")
 		}
 		if err := appendPMHistoryPoints(w, e.Data, series, nil, s.p.Now().UTC()); err != nil {
@@ -76,7 +83,7 @@ func (s *Source) pmHistory(ctx context.Context, w h.Window, series *h.Series) er
 		if len(series.Points)-initialPoints > 10000 {
 			return fmt.Errorf("PM history point budget exceeded")
 		}
-		if !e.Pagination.HasMore {
+		if !*e.Pagination.HasMore {
 			break
 		}
 		if e.Pagination.Next == nil || *e.Pagination.Next == "" || cursors[*e.Pagination.Next] || page == 99 {
@@ -100,7 +107,7 @@ func (s *Source) pmAsOf(ctx context.Context, w h.Window, at time.Time, series *h
 	if e.Data == nil {
 		return time.Time{}, fmt.Errorf("PM boundary omitted data")
 	}
-	if e.Pagination.HasMore {
+	if e.Pagination.HasMore == nil || *e.Pagination.HasMore || (e.Pagination.Next != nil && *e.Pagination.Next != "") {
 		return time.Time{}, fmt.Errorf("PM boundary response incomplete")
 	}
 	if err := appendPMHistoryPoints(w, e.Data, series, &at, s.p.Now().UTC()); err != nil {
@@ -120,25 +127,36 @@ func (s *Source) pmAsOf(ctx context.Context, w h.Window, at time.Time, series *h
 // answer can be older than the usual one-hour validity. That answer is still
 // the official latest price at the instant. It is carried only after settlement
 // evidence shows the market had not resolved by then.
-func (s *Source) pmSample(ctx context.Context, w h.Window, at time.Time, series *h.Series, triedSettlement *bool) error {
+func (s *Source) pmSample(ctx context.Context, w h.Window, at time.Time, series *h.Series, triedSettlement *bool) (bool, error) {
+	before := len(series.Points)
 	observed, err := s.pmAsOf(ctx, w, at, series)
 	if err != nil {
-		return err
+		return false, err
 	}
+	// Only an unambiguous, raw observation from this specific as_of
+	// request can identify an aged quote. Cached prices are not evidence.
+	stale := len(series.Points) == before+1 && series.Points[before].ResolutionSeconds == 0 && at.Sub(observed) > pmMaxAsOfCarry
 	h.SortSeries(series)
 	if _, ok := h.PriceAt(*series, at); ok {
-		return nil
+		return false, nil
 	}
 	if !*triedSettlement {
 		*triedSettlement = true
 		if err = s.pmSettlement(ctx, w, series); err != nil {
-			return err
+			return false, err
 		}
 	}
-	if _, ok := h.PriceAt(*series, at); !ok {
-		carryAsOf(series, observed, at)
+	if _, ok := h.PriceAt(*series, at); ok {
+		return false, nil
 	}
-	return nil
+	if stale {
+		// Do not downgrade an inconsistent response if our series has a
+		// newer observation at or before this instant.
+		i := sort.Search(len(series.Points), func(i int) bool { return series.Points[i].At.After(observed) })
+		return i == len(series.Points) || series.Points[i].At.After(at), nil
+	}
+	carryAsOf(series, observed, at)
+	return false, nil
 }
 
 // carryAsOf extends the as-of point observed at observed so it covers at.

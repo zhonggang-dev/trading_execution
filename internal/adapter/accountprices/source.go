@@ -242,7 +242,11 @@ func (s *Source) polymarket(ctx context.Context, w h.Window, series *h.Series) e
 }
 func (s *Source) pmSettlement(ctx context.Context, w h.Window, series *h.Series) error {
 	var response struct {
-		Data []map[string]json.RawMessage `json:"data"`
+		Data       []map[string]json.RawMessage `json:"data"`
+		Pagination struct {
+			HasMore bool   `json:"has_more"`
+			Next    string `json:"next_cursor"`
+		} `json:"pagination"`
 	}
 	if err := s.get(ctx, s.p.PMBaseURL, "/v2/resolutions", url.Values{"condition": {w.Asset.ConditionID}}, &response); err != nil {
 		return err
@@ -250,9 +254,17 @@ func (s *Source) pmSettlement(ctx context.Context, w h.Window, series *h.Series)
 	if response.Data == nil {
 		return fmt.Errorf("PM resolutions omitted data")
 	}
+	if response.Pagination.HasMore || response.Pagination.Next != "" {
+		return fmt.Errorf("incomplete PM resolutions")
+	}
 	var resolved map[string]json.RawMessage
 	for _, r := range response.Data {
-		if text(r["condition_id"]) == w.Asset.ConditionID && text(r["status"]) == "resolved" {
+		var condition, status string
+		if json.Unmarshal(r["condition_id"], &condition) != nil || condition != w.Asset.ConditionID ||
+			json.Unmarshal(r["status"], &status) != nil || status == "" || status != strings.TrimSpace(status) {
+			return fmt.Errorf("unverified PM resolution identity or status")
+		}
+		if status == "resolved" {
 			if resolved != nil {
 				return fmt.Errorf("duplicate PM resolution")
 			}

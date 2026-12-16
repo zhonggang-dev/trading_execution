@@ -143,7 +143,13 @@ func (s *AccountPriceHistoryStore) Save(ctx context.Context, r history.Result) e
 			return err
 		}
 	}
+	if err = saveStaleHistory(ctx, tx, r, id); err != nil {
+		return err
+	}
 	for _, c := range r.Series.Coverage {
+		if c.Reason == history.StalePMAsOf {
+			continue
+		}
 		if err = saveHistoryCoverage(ctx, tx, r.Window.Asset.Key(), id, c); err != nil {
 			return err
 		}
