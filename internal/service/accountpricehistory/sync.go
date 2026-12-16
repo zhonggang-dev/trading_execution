@@ -10,11 +10,12 @@ import (
 )
 
 type SyncOptions struct {
-	Now        time.Time
-	MaxWindows int
-	AllWindows bool
-	Workers    int
-	DryRun     bool
+	Now          time.Time
+	MaxWindows   int
+	AllWindows   bool
+	Workers      int
+	DryRun       bool
+	RecheckStale bool // Explicit backfills may revisit a known gap immediately.
 }
 
 // Match the source's per-window sample budget as well as its 14-day span.
@@ -28,17 +29,18 @@ type Failure struct {
 	Detail   string    `json:"detail,omitempty"`
 }
 type SyncReport struct {
-	Failures   []Failure `json:"failures,omitempty"`
-	StartedAt  time.Time `json:"started_at"`
-	FinishedAt time.Time `json:"finished_at"`
-	Targets    int       `json:"targets"`
-	Planned    int       `json:"planned"`
-	Saved      int       `json:"saved"`
-	Missing    int       `json:"missing"`
-	Failed     int       `json:"failed"`
-	Deferred   int       `json:"deferred"`
-	DryRun     bool      `json:"dry_run"`
-	Busy       bool      `json:"busy"`
+	Failures          []Failure `json:"failures,omitempty"`
+	StartedAt         time.Time `json:"started_at"`
+	FinishedAt        time.Time `json:"finished_at"`
+	Targets           int       `json:"targets"`
+	Planned           int       `json:"planned"`
+	Saved             int       `json:"saved"`
+	Missing           int       `json:"missing"`
+	StalePriceWindows int       `json:"stale_price_windows,omitempty"`
+	Failed            int       `json:"failed"`
+	Deferred          int       `json:"deferred"`
+	DryRun            bool      `json:"dry_run"`
+	Busy              bool      `json:"busy"`
 }
 
 // Plan verifies the actual computation samples even inside complete coverage.
@@ -46,12 +48,12 @@ type SyncReport struct {
 // The newest completed hour has its own bounded official refresh checkpoint;
 // an admissible older point alone must not stand in for hourly collection.
 func Plan(targets []Window, data Dataset, now time.Time) []Window {
-	return planWindows(targets, data, now, false)
+	return planWindows(targets, data, now, false, false)
 }
 
 // When the hour is handled by the first phase, only the older and event
 // requirements belong to the backfill phase.
-func planWindows(targets []Window, data Dataset, now time.Time, hourHandled bool) []Window {
+func planWindows(targets []Window, data Dataset, now time.Time, hourHandled, recheckStale bool) []Window {
 	hour := now.UTC().Truncate(time.Hour)
 	legacy := []Window{}
 	result := []Window{}
@@ -63,14 +65,18 @@ func planWindows(targets []Window, data Dataset, now time.Time, hourHandled bool
 		}
 		missing := []time.Time{}
 		series := data.Series[target.Asset.Key()]
-		if !hourHandled && !refreshes[target.Asset.Key()] {
+		var skip map[int64]bool
+		if !recheckStale {
+			skip = recentStale(target.Asset, series, now)
+		}
+		if !hourHandled && !skip[hour.UnixNano()] && !refreshes[target.Asset.Key()] {
 			if refresh, ok := hourlyRefresh(target, series, now); ok {
 				result = append(result, refresh)
 				refreshes[target.Asset.Key()] = true
 			}
 		}
 		for _, at := range RequiredTimes(target) {
-			if !at.Before(now) || (hourHandled && at.Equal(hour)) {
+			if !at.Before(now) || skip[at.UnixNano()] || (at.Equal(hour) && (hourHandled || refreshes[target.Asset.Key()])) {
 				continue
 			}
 			if _, ok := PriceAt(series, at); !ok {
@@ -143,7 +149,8 @@ type hourlyPlan struct {
 	data           Dataset
 }
 
-func planHourly(ctx context.Context, store Store, targets []Window, hour time.Time) (hourlyPlan, error) {
+func planHourly(ctx context.Context, store Store, targets []Window, options SyncOptions) (hourlyPlan, error) {
+	hour := options.Now.UTC().Truncate(time.Hour)
 	windows := []Window{}
 	indices := map[string]int{}
 	for _, target := range targets {
@@ -169,7 +176,7 @@ func planHourly(ctx context.Context, store Store, targets []Window, hour time.Ti
 	plan := hourlyPlan{data: data}
 	for _, window := range windows {
 		series := data.Series[window.Asset.Key()]
-		if !needsHourlyRefresh(series, hour) {
+		if !needsHourlyRefresh(series, hour) || (!options.RecheckStale && recentStale(window.Asset, series, options.Now)[hour.UnixNano()]) {
 			continue
 		}
 		_, available := PriceAt(series, hour)
@@ -343,20 +350,20 @@ func Run(ctx context.Context, store Store, source Source, options SyncOptions) (
 			return report, err
 		}
 	}
-	jobs := planWindows(targets, data, options.Now, options.AllWindows)
+	jobs := planWindows(targets, data, options.Now, options.AllWindows, options.RecheckStale)
 	report.Planned += len(jobs)
 	if !options.AllWindows && len(jobs) > options.MaxWindows {
 		report.Deferred = len(jobs) - options.MaxWindows
 		jobs = jobs[:options.MaxWindows]
 	}
 	if !options.DryRun && len(jobs) > 0 {
-		err = runWindows(ctx, store, source, jobs, data, options.Workers, &report)
+		err = runWindows(ctx, store, source, jobs, data, options.Workers, &report, nil)
 	}
 	report.FinishedAt = time.Now().UTC()
 	if err != nil {
 		return report, err
 	}
-	if report.Missing > 0 {
+	if report.Missing != report.StalePriceWindows {
 		return report, fmt.Errorf("history sync has missing price windows")
 	}
 	if report.Failed > 0 {
@@ -370,7 +377,7 @@ func Run(ctx context.Context, store Store, source Source, options SyncOptions) (
 
 func syncHourly(ctx context.Context, store Store, source Source, targets []Window, options SyncOptions, report *SyncReport) error {
 	hour := options.Now.UTC().Truncate(time.Hour)
-	plan, err := planHourly(ctx, store, targets, hour)
+	plan, err := planHourly(ctx, store, targets, options)
 	if err != nil {
 		return err
 	}
@@ -386,11 +393,12 @@ func syncHourly(ctx context.Context, store Store, source Source, targets []Windo
 		if options.DryRun || len(group.windows) == 0 {
 			continue
 		}
-		missing, failed := report.Missing, report.Failed
-		if err := runWindows(ctx, store, source, group.windows, plan.data, options.Workers, report); err != nil {
+		unresolved, failed := report.Missing-report.StalePriceWindows, report.Failed
+		savedStale := make(map[string]bool)
+		if err := runWindows(ctx, store, source, group.windows, plan.data, options.Workers, report, savedStale); err != nil {
 			return err
 		}
-		if !group.repair || (report.Missing == missing && report.Failed == failed) {
+		if !group.repair || (report.Missing-report.StalePriceWindows == unresolved && report.Failed == failed) {
 			continue
 		}
 		// Recheck what was durably saved. Only still-missing marks get one
@@ -402,14 +410,20 @@ func syncHourly(ctx context.Context, store Store, source Source, targets []Windo
 		}
 		repairs := []Window{}
 		for _, w := range group.windows {
-			if _, ok := PriceAt(data.Series[w.Asset.Key()], hour); !ok {
+			series := data.Series[w.Asset.Key()]
+			// The group may also contain a real source error. Never retry
+			// a successfully observed stale mark along with that error.
+			if savedStale[w.Asset.Key()] {
+				continue
+			}
+			if _, ok := PriceAt(series, hour); !ok {
 				w.RefreshAt = nil
 				repairs = append(repairs, w)
 			}
 		}
 		report.Planned += len(repairs)
 		if len(repairs) > 0 {
-			if err := runWindows(ctx, store, source, repairs, data, options.Workers, report); err != nil {
+			if err := runWindows(ctx, store, source, repairs, data, options.Workers, report, nil); err != nil {
 				return err
 			}
 		}
@@ -417,7 +431,7 @@ func syncHourly(ctx context.Context, store Store, source Source, targets []Windo
 	return nil
 }
 
-func runWindows(ctx context.Context, store Store, source Source, jobs []Window, data Dataset, workerCount int, report *SyncReport) error {
+func runWindows(ctx context.Context, store Store, source Source, jobs []Window, data Dataset, workerCount int, report *SyncReport, savedStale map[string]bool) error {
 	if source == nil {
 		return fmt.Errorf("history source required")
 	}
@@ -457,14 +471,17 @@ func runWindows(ctx context.Context, store Store, source Source, jobs []Window, 
 					mu.Unlock()
 					continue
 				}
-				missing := false
-				for _, c := range result.Series.Coverage {
-					missing = missing || c.State != "complete"
-				}
+				missing, staleOnly := windowGaps(job, result.Series.Coverage)
 				mu.Lock()
 				report.Saved++
 				if missing {
 					report.Missing++
+					if staleOnly {
+						report.StalePriceWindows++
+						if savedStale != nil {
+							savedStale[job.Asset.Key()] = true
+						}
+					}
 				}
 				mu.Unlock()
 			}

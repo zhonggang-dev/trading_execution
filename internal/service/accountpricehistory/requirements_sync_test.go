@@ -47,7 +47,9 @@ func TestPlanSplits10001RequiredSamplesWithoutDroppingTargets(t *testing.T) {
 		requested[i] = at.Add(time.Duration(i) * time.Second)
 	}
 	w := Window{Asset: testAsset(), From: at, To: requested[len(requested)-1], RequiredAt: requested}
-	jobs := Plan([]Window{w}, Dataset{Series: map[string]Series{}}, w.To.Add(time.Minute))
+	// Keep all 10,001 samples in the historical phase. A separate test
+	// checks that the current-hour sample is fetched only once.
+	jobs := Plan([]Window{w}, Dataset{Series: map[string]Series{}}, w.To.Add(time.Hour))
 	warm := []Window{}
 	for _, job := range jobs {
 		if job.RefreshAt == nil {

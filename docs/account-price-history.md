@@ -9,7 +9,7 @@
 - `account_price_history_windows`：不可更新/删除/截断的原始窗口证据。相同资产、窗口、规范化证据幂等；价格修订保留新证据。
 - `account_price_history_points`：按资产及有效时刻唯一的最新点投影。
 - `account_price_history_settlements`：按资产及真实结算生效时间的终价投影。
-- `account_price_history_coverage`：成功覆盖的连续窗口合并；失败/缺口只保留最新状态投影。
+- `account_price_history_coverage`：成功覆盖的连续窗口合并，普通失败和缺口保留最新状态。已核实的过期缺价按资产和采样时刻分别记录。
 
 `postgres.NewAccountPriceHistoryStore(db)` 实现 `accountpricehistory.Reader.Load(ctx, []Window)`。读取投影而不加载所有原始审计窗口；有效输入有点数、字节、覆盖行预算。版本指纹由有效输入内容生成，价格回到此前出现过的值仍能使缓存失效。
 
@@ -29,13 +29,21 @@ Kalshi市场K线按 `market_settled_ts` 路由live/archive；成交流水独立�
 go build -o accountpricehistory ./cmd/accountpricehistory
 accountpricehistory plan --max-windows 250
 accountpricehistory backfill --max-windows 250 --timeout 45m
-accountpricehistory incremental --max-windows 250 --timeout 45m
+accountpricehistory incremental --all-windows --timeout 45m
 accountpricehistory coverage
 ```
 
 连接从 `TRADING_EXECUTION_DATABASE_URL` 读取，或用 `--database-env NAME` 指向已有受限环境变量；不把URL放命令行，不记录凭据。源URL默认官方地址，测试/专用部署可用 `ACCOUNT_HISTORY_PM_BASE_URL`、`ACCOUNT_HISTORY_GAMMA_BASE_URL`、`ACCOUNT_HISTORY_KALSHI_BASE_URL`。
 
-`plan` 与 `--dry-run` 只读目标和既有覆盖，不访问行情、不保存事实。backfill/incremental使用相同恢复计划：跳过完整覆盖，补失败和漏窗，重查最近两小时以接纳迟到修订。首次执行按需分批重复，关注 `planned/saved/missing/failed/deferred`；`deferred>0`表示预算内仅完成一部分。`missing/failed>0`退出非零，失败详情有界。未知或失败不会作为成功checkpoint。
+`plan` 与 `--dry-run` 只读目标和既有覆盖，不访问行情或保存事实。`incremental --all-windows` 先采集最新整点，再补历史缺口。一次运行内已确认的过期缺价不随同组其他资产的故障立即重试。
+
+### Polymarket 过期缺价
+
+仅当本次官方 `as_of` 查询完整返回一个原始价点（`resolution_seconds=0`），距所需时刻严格超过 24 小时，没有较新的相反证据，且已核实没有当时可用的官方结算时，才记 `state=missing`、`reason=pm_stale_as_of`。刚好 24 小时仍遵循原有可用条件。不得延长过期价、填零或标为整点采价成功。账本和 `coverage` 继续显示真实缺口。
+
+增量计划对同一资产的同一缺价时点在核实后 24 小时内跳过，满 24 小时重新查价。每个新整点独立采集。`backfill` 可提前复查。显式复查遇到来源异常或普通缺价时继续按失败处理。有效报价或结算出现后，按实际采样和结算生效时间更新投影。原始历史窗口仍只追加。
+
+`missing` 统计已保存且仍有缺口的窗口。`stale_price_windows` 是其中所有缺口都已证实过期的窗口数，为零时可省略。普通缺价、混合缺价、来源或存储失败及账户不完整均返回非零。仅有已核实的过期缺价时命令可以正常结束，报告保留两个计数。预算不足时 `deferred` 另计，不能视作已同步完毕。
 
 `coverage` 在最近已完成UTC小时内检查持有段起止边界和整点，边界恰逢整点只计一次；取消或超时返回失败，不把未完成检查当作零缺口。
 
@@ -58,12 +66,14 @@ accountpricehistory coverage
 统一复用prediction_infra现有XXL-JOB BEAN执行器，handler为 `syncAccountPriceHistoryJob`。它无shell直接调用固定CLI：
 
 ```text
-/opt/trading-execution/account-price-history/current/accountpricehistory incremental --max-windows 250 --timeout 45m
+/opt/trading-execution/account-price-history/current/accountpricehistory incremental --all-windows --timeout 45m
 ```
 
-Infra配置 `ACCOUNT_PRICE_HISTORY_ENABLED/BINARY/DATABASE_URL/MAX_WINDOWS/TIMEOUT`；默认关闭；小时任务配置与XXL参数硬上限均为250窗口/45m，参数只能进一步收紧配置。BINARY为上述受保护绝对路径，DATABASE_URL来自服务器专用受限环境，子进程仅获得PATH和专用数据库连接配置，不继承整份Infra凭据。XXL参数仅允许 `{"max_windows":250,"timeout":"45m"}`，只能收紧配置预算。
+Infra配置 `ACCOUNT_PRICE_HISTORY_ENABLED/BINARY/DATABASE_URL/MAX_WINDOWS/TIMEOUT`；默认关闭；默认在 45 分钟内处理全部窗口。显式设置窗口数时，上限为 250，参数只能进一步收紧配置。BINARY为上述受保护绝对路径，DATABASE_URL来自服务器专用受限环境，子进程仅获得PATH和专用数据库连接配置，不继承整份Infra凭据。XXL 参数仅允许设置 `max_windows` 和 `timeout`。
 
-首次回填及五账户覆盖验证完成后，在XXL Admin创建BEAN任务，使用每小时:17调度（例如cron `0 17 * * * ?`），配置失败重试与防重叠策略。CLI自身仍有数据库防重入锁、并发最多2、总速率最多2req/s、单HTTP12秒及有限重试。busy、failed、missing、deferred或无效报告必须失败回调，不能把未执行或未完成当成功；取消先SIGTERM，再有界结束，断点可续。XXL日志只保留job/log ID及结构化计数，不原样透传stderr或失败详情。
+216 的 XXL 任务 31 在每小时第 1 分钟触发，启用防重叠。CLI 自身有数据库防重入锁，并发最多 2，总速率每秒最多 2 次，单 HTTP 请求 12 秒及有限重试。仅在退出正常、`saved=planned`、`missing=stale_price_windows`、无失败明细、非忙碌、非演练且无失败或延期时，调度器才能回调成功。无效报告仍视为异常。XXL 日志只保留任务标识和结构化计数。取消时先发送 SIGTERM，再有界结束。
+
+先升级兼容新旧报告的中台，再切换独立历史工具。旧工具省略过期计数时按零处理。回退先恢复独立工具，再恢复中台。
 
 仓库不再提供该任务的systemd service/timer模板，避免双调度入口。部署后观察至少两次真实XXL小时触发及回调；不得为验收手动触发交易周期。
 

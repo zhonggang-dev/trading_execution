@@ -14,7 +14,7 @@ import (
 // are read-only seeds; only newly acquired points or extended proofs are saved.
 func (s *Source) FetchWithSeries(ctx context.Context, w h.Window, seed h.Series) (h.Result, error) {
 	if w.RefreshAt != nil {
-		return s.refreshCompletedHour(ctx, w, seed.Settlements)
+		return s.refreshCompletedHour(ctx, w, seed)
 	}
 	if w.RequiredAt == nil {
 		return s.FetchWithSettlements(ctx, w, seed.Settlements)
@@ -44,6 +44,7 @@ func (s *Source) FetchWithSeries(ctx context.Context, w h.Window, seed h.Series)
 		}
 	}
 	warm := len(seed.Points) > 0
+	stale := map[time.Time]bool{}
 	if need && w.Asset.MarketSource == "POLYMARKET" {
 		if !warm && w.To.Sub(w.From) <= 14*24*time.Hour {
 			if err = s.pmHistory(ctx, w, &combined); err != nil {
@@ -59,7 +60,7 @@ func (s *Source) FetchWithSeries(ctx context.Context, w h.Window, seed h.Series)
 			if _, ok := h.PriceAt(combined, at); ok {
 				continue
 			}
-			if err = s.pmSample(ctx, w, at, &combined, &triedSettlement); err != nil {
+			if stale[at], err = s.pmSample(ctx, w, at, &combined, &triedSettlement); err != nil {
 				return h.Result{}, err
 			}
 		}
@@ -126,13 +127,24 @@ func (s *Source) FetchWithSeries(ctx context.Context, w h.Window, seed h.Series)
 			result.Series.Points = append(result.Series.Points, p)
 		}
 	}
-	state, reason := "complete", ""
+	// Missing evidence applies to exact requested instants only. Keep
+	// unresolved marks with other causes visible as hard failures.
+	now := s.p.Now().UTC()
+	ordinaryMissing := false
 	for _, at := range required {
-		if _, ok := h.PriceAt(combined, at); !ok {
-			state, reason = "missing", "missing_prices"
-			break
+		if _, ok := h.PriceAt(combined, at); ok {
+			continue
 		}
+		if !stale[at] {
+			ordinaryMissing = true
+			continue
+		}
+		result.Series.Coverage = append(result.Series.Coverage, h.Coverage{From: at, To: at, State: "missing", Reason: h.StalePMAsOf, FetchedAt: now})
 	}
-	result.Series.Coverage = append(result.Series.Coverage, h.Coverage{From: w.From, To: w.To, State: state, Reason: reason, FetchedAt: s.p.Now().UTC()})
+	if ordinaryMissing {
+		result.Series.Coverage = append(result.Series.Coverage, h.Coverage{From: w.From, To: w.To, State: "missing", Reason: "missing_prices", FetchedAt: now})
+	} else if len(result.Series.Coverage) == 0 {
+		result.Series.Coverage = append(result.Series.Coverage, h.Coverage{From: w.From, To: w.To, State: "complete", FetchedAt: now})
+	}
 	return result, nil
 }
