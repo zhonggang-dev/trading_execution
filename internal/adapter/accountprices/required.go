@@ -3,6 +3,7 @@ package accountprices
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -87,7 +88,28 @@ func (s *Source) FetchWithSeries(ctx context.Context, w h.Window, seed h.Series)
 			if w.Asset.TokenID != "kalshi:"+w.Asset.MarketID+":"+name || (w.Asset.OutcomeIndex != nil && *w.Asset.OutcomeIndex != index) {
 				return h.Result{}, fmt.Errorf("Kalshi outcome identity mismatch")
 			}
-			err = s.fillKalshiGaps(ctx, w, &combined, no)
+			// The newest hour is refreshed first. A cached point after a
+			// missing mark cannot seed a trade-based repair of that mark.
+			// Load official candles for the prefix only, leaving later
+			// anchors and the existing bounded trade repair intact.
+			first := combined.Points[0].At
+			prefix := sort.Search(len(required), func(i int) bool { return !required[i].Before(first) })
+			if prefix > 0 {
+				leading := w
+				leading.RequiredAt = required[:prefix]
+				leading.From, leading.To = required[0], required[prefix-1]
+				if leading.To.Sub(leading.From) > 14*24*time.Hour {
+					return h.Result{}, fmt.Errorf("cold required window exceeds budget")
+				}
+				if err = s.kalshi(ctx, leading, &combined); err != nil {
+					return h.Result{}, err
+				}
+			}
+			if prefix < len(required) {
+				tail := w
+				tail.RequiredAt = required[prefix:]
+				err = s.fillKalshiGaps(ctx, tail, &combined, no)
+			}
 		}
 		if err != nil {
 			return h.Result{}, err
