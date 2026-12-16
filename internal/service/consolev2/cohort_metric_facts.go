@@ -79,7 +79,7 @@ type cohortLot struct {
 	id                                                 string
 	asset                                              CoreAssetFact
 	originalShares, remainingShares, principal, buyFee *big.Rat
-	opened                                             time.Time
+	opened, lastDisposition                            time.Time
 	closedShares, closedAsOf, realized, sellFees       *big.Rat
 	dispositions                                       []CohortReplayDisposition
 	originalText, remainingText, principalText         string
@@ -308,6 +308,7 @@ func (reader *Reader) CohortMetricFacts(ctx context.Context, filter CohortFilter
 			rows.Close()
 			return CohortMetricFacts{}, ErrUnavailable
 		}
+		l.lastDisposition = at
 		l.closedShares.Add(l.closedShares, qty)
 		if l.closedShares.Cmp(l.originalShares) > 0 {
 			rows.Close()
@@ -334,6 +335,9 @@ func (reader *Reader) CohortMetricFacts(ctx context.Context, filter CohortFilter
 		events = append(events, cohortCashEvent{at: at, phase: 1, id: flow + ":" + id, account: l.asset.ExecutionAccountID, delta: new(big.Rat).Neg(cost)})
 	}
 	if err = queryRowsError(rows, "cohort disposition rows"); err != nil {
+		return CohortMetricFacts{}, err
+	}
+	if err := applyCohortTransfers(ctx, tx, lots, now, asOf, flowCount, &events); err != nil {
 		return CohortMetricFacts{}, err
 	}
 	// Older operator cleanups closed some lots without a disposition allocation.

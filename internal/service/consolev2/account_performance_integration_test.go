@@ -44,6 +44,10 @@ func newPerformanceFixture(t *testing.T) performanceFixture {
 	for _, table := range []string{"execution_accounts", "execution_orders", "position_lots", "position_events", "strategy_orderbook_snapshot_batches", "strategy_orderbook_snapshots"} {
 		f.exec(t, `CREATE TEMP TABLE `+table+` AS SELECT * FROM `+table+` WITH NO DATA`)
 	}
+	// CREATE TABLE AS loses migration 0053's legacy shared-batch default.
+	for _, table := range []string{"strategy_orderbook_snapshot_batches", "strategy_orderbook_snapshots"} {
+		f.exec(t, `ALTER TABLE `+table+` ALTER COLUMN execution_account_id SET DEFAULT ''`)
+	}
 	f.exec(t, `INSERT INTO execution_accounts(execution_account_id) VALUES('pm'),('unprefixed-k'),('flat'),('unmanaged')`)
 	for _, a := range []struct{ id, source, token, market, condition, shares, cost string }{
 		{"pm", "POLYMARKET", "token-p", "market-p", "condition-p", "2", "0.4"},

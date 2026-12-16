@@ -20,6 +20,7 @@ type CohortReplayDisposition struct {
 	At            time.Time
 	Shares        string
 	GrossProceeds string
+	TransferOut   bool // Non-cash transfer at book cost. No proceeds or realized P&L.
 }
 
 type CohortReplayFact struct {
