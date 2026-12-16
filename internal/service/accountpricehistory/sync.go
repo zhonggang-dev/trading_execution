@@ -310,10 +310,21 @@ func Run(ctx context.Context, store Store, source Source, options SyncOptions) (
 	}
 	defer unlock()
 	targets, err := store.Targets(ctx, options.Now)
-	if err != nil {
+	// A joined/wrapped database error or any other failure is never a partial plan.
+	gap, partial := err.(*IncompleteAccountsError)
+	if err != nil && !partial {
 		return report, err
 	}
 	report.Targets = len(targets)
+	if partial {
+		// The scheduler validates window counts independently. Account gaps are
+		// not failed price windows. Signal incompleteness via diagnostics + exit.
+		report.Failures = append(report.Failures, Failure{Reason: "incomplete_accounts", Detail: gap.Error(), From: options.Now, To: options.Now})
+		if len(targets) == 0 {
+			report.FinishedAt = time.Now().UTC()
+			return report, gap
+		}
+	}
 	if options.AllWindows {
 		if err := syncHourly(ctx, store, source, targets, options, &report); err != nil {
 			report.FinishedAt = time.Now().UTC()
@@ -350,6 +361,9 @@ func Run(ctx context.Context, store Store, source Source, options SyncOptions) (
 	}
 	if report.Failed > 0 {
 		return report, fmt.Errorf("history sync has failed windows")
+	}
+	if partial {
+		return report, gap
 	}
 	return report, nil
 }

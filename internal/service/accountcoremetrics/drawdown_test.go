@@ -384,3 +384,23 @@ func BenchmarkDrawdownHistorical114000Marks(b *testing.B) {
 		}
 	}
 }
+
+func TestBookCostTransferRemovesHoldingsWithoutSaleOrLoss(t *testing.T) {
+	at := drawdownStart.Add(2 * time.Hour)
+	move := replayFlow("transfer", "0.0082", "0", at)
+	move.TransferOut = true
+	lot := replayLot("source", "yes", "25", "3.35", "0", drawdownStart,
+		replayFlow("sale", "24.9918", "6.80", at.Add(-time.Hour)), move)
+	got, err := prepareDrawdown(context.Background(), []consolev2.CohortReplayLot{lot}, "pm", at)
+	if err != nil || len(got.changes) != 3 {
+		t.Fatalf("unexpected replay %v %v", got.changes, err)
+	}
+	c := got.changes[2]
+	if c.profit.Sign() != 0 || c.cost.FloatString(7) != "-0.0010988" || c.shares.FloatString(4) != "-0.0082" {
+		t.Errorf("wrong contribution of noncash transfer: %+v", c)
+	}
+	lot.Dispositions[1].GrossProceeds = "1"
+	if _, err := prepareDrawdown(context.Background(), []consolev2.CohortReplayLot{lot}, "pm", at); !errors.Is(err, consolev2.ErrUnavailable) {
+		t.Fatal("accepted simultaneous transfer and sale")
+	}
+}

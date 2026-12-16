@@ -57,6 +57,17 @@ func requirementNumber(s string) (*big.Rat, error) {
 	return v, nil
 }
 
+// IncompleteAccountsError is returned with usable windows only when the
+// affected accounts were excluded in full. No other error permits partial work.
+type IncompleteAccountsError struct {
+	MissingDisposition int
+	InvalidHolding     int
+}
+
+func (e *IncompleteAccountsError) Error() string {
+	return fmt.Sprintf("missing_disposition_evidence=%d invalid_holding_evidence=%d", e.MissingDisposition, e.InvalidHolding)
+}
+
 // BuildRequirements uses the already verified cohort ownership/disposition
 // projection. Each account's complete cash-event clock values every asset that
 // remains held after that event. It shares prices across accounts, never lots.
@@ -65,7 +76,7 @@ func BuildRequirements(ctx context.Context, facts consolev2.CohortMetricFacts) (
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if facts.ObservedAt.IsZero() || len(facts.UnavailableAccounts) != 0 {
+	if facts.ObservedAt.IsZero() {
 		return nil, fmt.Errorf("historical requirements lack complete ledger facts")
 	}
 	asOf := facts.ObservedAt.UTC()
@@ -76,9 +87,20 @@ func BuildRequirements(ctx context.Context, facts consolev2.CohortMetricFacts) (
 	required := map[string]map[int64]time.Time{}
 	totalSamples := 0
 	accounts := map[string]bool{}
+	excluded := map[string]bool{}
+	for _, gap := range facts.UnavailableAccounts {
+		id := gap.ExecutionAccountID
+		_, hasReplay := facts.Replay[id]
+		_, hasCohort := facts.Cohorts[id]
+		if gap.Reason != "missing_disposition_evidence" || id == "" || consolev2.ValidatePerformanceAccountID(id) != nil ||
+			(gap.MarketSource != "POLYMARKET" && gap.MarketSource != "KALSHI") || excluded[id] || hasReplay || hasCohort {
+			return nil, fmt.Errorf("invalid historical requirement exclusion")
+		}
+		excluded[id] = true
+	}
 	for _, account := range facts.Accounts {
 		id := account.Metrics.ExecutionAccountID
-		if id == "" || accounts[id] {
+		if id == "" || accounts[id] || excluded[id] {
 			return nil, fmt.Errorf("duplicate requirement account")
 		}
 		accounts[id] = true
@@ -246,5 +268,8 @@ func BuildRequirements(ctx context.Context, facts consolev2.CohortMetricFacts) (
 		}
 		return result[i].Asset.Key() < result[j].Asset.Key()
 	})
+	if len(excluded) > 0 {
+		return result, &IncompleteAccountsError{MissingDisposition: len(excluded)}
+	}
 	return result, nil
 }

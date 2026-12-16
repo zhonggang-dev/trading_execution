@@ -98,7 +98,14 @@ func prepareDrawdown(ctx context.Context, lots []consolev2.CohortReplayLot, acco
 				return r, consolev2.ErrUnavailable
 			}
 			cost := new(big.Rat).Quo(new(big.Rat).Mul(principal, q), qty)
-			r.changes = append(r.changes, drawdownChange{at: d.At, asset: key, shares: new(big.Rat).Neg(q), cost: new(big.Rat).Neg(cost), profit: new(big.Rat).Sub(gross, cost)})
+			profit := new(big.Rat).Sub(gross, cost)
+			if d.TransferOut {
+				if gross.Sign() != 0 {
+					return r, consolev2.ErrUnavailable
+				}
+				profit.SetInt64(0)
+			}
+			r.changes = append(r.changes, drawdownChange{at: d.At, asset: key, shares: new(big.Rat).Neg(q), cost: new(big.Rat).Neg(cost), profit: profit})
 			if d.At.After(last) {
 				last = d.At
 			}
