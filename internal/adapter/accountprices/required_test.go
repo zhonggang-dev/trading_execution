@@ -164,11 +164,11 @@ func TestRequiredPMCarriesOfficialAsOfAcrossAQuietGap(t *testing.T) {
 	}
 }
 
-func TestRequiredPMDoesNotCarryBeyondTheLimitOrWithoutAnAnswer(t *testing.T) {
+func TestRequiredPMDoesNotCarryWithoutRawAsOfEvidence(t *testing.T) {
 	at := time.Date(2026, 11, 10, 13, 0, 0, 0, time.UTC)
 	for name, body := range map[string]string{
-		"too old":   fmt.Sprintf(`{"data":[{"timestamp":%d,"price":0.51,"resolution_seconds":0}],"pagination":{"has_more":false}}`, at.Add(-pmMaxAsOfCarry-time.Second).Unix()),
-		"no answer": `{"data":[],"pagination":{"has_more":false}}`,
+		"hourly bucket": fmt.Sprintf(`{"data":[{"timestamp":%d,"price":0.51,"resolution_seconds":3600}],"pagination":{"has_more":false}}`, at.Add(-72*time.Hour).Unix()),
+		"no answer":     `{"data":[],"pagination":{"has_more":false}}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			source, close := fixtureSource(t, func(w http.ResponseWriter, r *http.Request) {
@@ -184,11 +184,7 @@ func TestRequiredPMDoesNotCarryBeyondTheLimitOrWithoutAnAnswer(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			want := "missing_prices"
-			if name == "too old" {
-				want = h.StalePMAsOf
-			}
-			if result.Series.Coverage[0].State != "missing" || result.Series.Coverage[0].Reason != want {
+			if result.Series.Coverage[0].State != "missing" || result.Series.Coverage[0].Reason != "missing_prices" {
 				t.Fatalf("coverage = %+v, want a reported gap", result.Series.Coverage)
 			}
 		})
@@ -222,7 +218,7 @@ func TestRequiredPMLooksUpSettlementBeforeCarrying(t *testing.T) {
 	source, close := fixtureSource(t, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v2/prices-history":
-			fmt.Fprintf(w, `{"data":[{"timestamp":%d,"price":0.51,"resolution_seconds":0}],"pagination":{"has_more":false}}`, at.Add(-2*time.Hour).Unix())
+			fmt.Fprintf(w, `{"data":[{"timestamp":%d,"price":0.51,"resolution_seconds":0}],"pagination":{"has_more":false}}`, at.Add(-29*time.Hour).Unix())
 		case "/v2/resolutions":
 			fmt.Fprintf(w, `{"data":[{"condition_id":"condition","status":"resolved","transaction_hash":"0x%s","log_index":"1","last_update_timestamp":"%d"}]}`, strings.Repeat("a", 64), resolved.Unix())
 		case "/markets/1":

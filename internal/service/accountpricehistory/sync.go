@@ -10,12 +10,11 @@ import (
 )
 
 type SyncOptions struct {
-	Now          time.Time
-	MaxWindows   int
-	AllWindows   bool
-	Workers      int
-	DryRun       bool
-	RecheckStale bool // Explicit backfills may revisit a known gap immediately.
+	Now        time.Time
+	MaxWindows int
+	AllWindows bool
+	Workers    int
+	DryRun     bool
 }
 
 // Match the source's per-window sample budget as well as its 14-day span.
@@ -48,12 +47,12 @@ type SyncReport struct {
 // The newest completed hour has its own bounded official refresh checkpoint;
 // an admissible older point alone must not stand in for hourly collection.
 func Plan(targets []Window, data Dataset, now time.Time) []Window {
-	return planWindows(targets, data, now, false, false)
+	return planWindows(targets, data, now, false)
 }
 
 // When the hour is handled by the first phase, only the older and event
 // requirements belong to the backfill phase.
-func planWindows(targets []Window, data Dataset, now time.Time, hourHandled, recheckStale bool) []Window {
+func planWindows(targets []Window, data Dataset, now time.Time, hourHandled bool) []Window {
 	hour := now.UTC().Truncate(time.Hour)
 	legacy := []Window{}
 	result := []Window{}
@@ -65,18 +64,14 @@ func planWindows(targets []Window, data Dataset, now time.Time, hourHandled, rec
 		}
 		missing := []time.Time{}
 		series := data.Series[target.Asset.Key()]
-		var skip map[int64]bool
-		if !recheckStale {
-			skip = recentStale(target.Asset, series, now)
-		}
-		if !hourHandled && !skip[hour.UnixNano()] && !refreshes[target.Asset.Key()] {
+		if !hourHandled && !refreshes[target.Asset.Key()] {
 			if refresh, ok := hourlyRefresh(target, series, now); ok {
 				result = append(result, refresh)
 				refreshes[target.Asset.Key()] = true
 			}
 		}
 		for _, at := range RequiredTimes(target) {
-			if !at.Before(now) || skip[at.UnixNano()] || (at.Equal(hour) && (hourHandled || refreshes[target.Asset.Key()])) {
+			if !at.Before(now) || (at.Equal(hour) && (hourHandled || refreshes[target.Asset.Key()])) {
 				continue
 			}
 			if _, ok := PriceAt(series, at); !ok {
@@ -176,7 +171,7 @@ func planHourly(ctx context.Context, store Store, targets []Window, options Sync
 	plan := hourlyPlan{data: data}
 	for _, window := range windows {
 		series := data.Series[window.Asset.Key()]
-		if !needsHourlyRefresh(series, hour) || (!options.RecheckStale && recentStale(window.Asset, series, options.Now)[hour.UnixNano()]) {
+		if !needsHourlyRefresh(series, hour) {
 			continue
 		}
 		_, available := PriceAt(series, hour)
@@ -350,7 +345,7 @@ func Run(ctx context.Context, store Store, source Source, options SyncOptions) (
 			return report, err
 		}
 	}
-	jobs := planWindows(targets, data, options.Now, options.AllWindows, options.RecheckStale)
+	jobs := planWindows(targets, data, options.Now, options.AllWindows)
 	report.Planned += len(jobs)
 	if !options.AllWindows && len(jobs) > options.MaxWindows {
 		report.Deferred = len(jobs) - options.MaxWindows

@@ -10,7 +10,7 @@ import (
 	h "github.com/UniPat-AI/trading_execution/internal/service/accountpricehistory"
 )
 
-func TestPMStaleAsOfRequiresFreshEvidenceAndStillHasNoPrice(t *testing.T) {
+func TestPMCarryRequiresFreshAsOfEvidence(t *testing.T) {
 	at := time.Date(2026, 12, 16, 5, 0, 0, 0, time.UTC)
 	old := at.Add(-24*time.Hour - 50*time.Second)
 	sample := func(ts time.Time, r int) string {
@@ -21,7 +21,8 @@ func TestPMStaleAsOfRequiresFreshEvidenceAndStillHasNoPrice(t *testing.T) {
 		reason       string
 		hard, priced bool
 	}{
-		{"verified", sample(old, 0), "pm_stale_as_of", false, false},
+		{"over 24h", sample(old, 0), "", false, true},
+		{"ambiguous", fmt.Sprintf(`{"data":[{"price":0.5,"timestamp":%d,"resolution_seconds":0},{"price":0.6,"timestamp":%d,"resolution_seconds":0}],"pagination":{"has_more":false}}`, old.Unix(), old.Unix()), "", true, false},
 		{"exactly 24h", sample(at.Add(-24*time.Hour), 0), "", false, true},
 		{"no answer", `{"data":[],"pagination":{"has_more":false}}`, "missing_prices", false, false},
 		{"coarse", sample(old, 3600), "missing_prices", false, false},
@@ -127,7 +128,7 @@ func TestPMStaleRejectsUnverifiedResolutionOrLaterEvidence(t *testing.T) {
 	}
 }
 
-func TestPMStaleAndOrdinaryGapsInOneWindow(t *testing.T) {
+func TestPMCarriedPriceCannotCoverALaterUnverifiedSample(t *testing.T) {
 	at := time.Date(2026, 12, 16, 5, 0, 0, 0, time.UTC)
 	later := at.Add(time.Hour)
 	old := at.Add(-25 * time.Hour)
@@ -147,7 +148,13 @@ func TestPMStaleAndOrdinaryGapsInOneWindow(t *testing.T) {
 	seed := h.Series{Points: []h.Point{{At: old, Price: "0.51", ResolutionSeconds: 0, Source: "PM_HISTORY"}}}
 	result, err := src.FetchWithSeries(context.Background(), job, seed)
 	c := result.Series.Coverage
-	if err != nil || len(c) != 2 || !c[0].IsStalePrice() || !c[0].From.Equal(at) || c[1].Reason != "missing_prices" {
+	if err != nil || len(c) != 1 || c[0].Reason != "missing_prices" {
 		t.Fatal("ordinary gap hidden", err, result)
+	}
+	if p, ok := h.PriceAt(result.Series, at); !ok || p.ValidUntil == nil || !p.ValidUntil.Equal(at) {
+		t.Fatal("missing verified carry", p)
+	}
+	if _, ok := h.PriceAt(result.Series, later); ok {
+		t.Fatal("extended beyond the verified sample")
 	}
 }

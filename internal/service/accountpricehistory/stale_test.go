@@ -8,49 +8,35 @@ import (
 	"time"
 )
 
-func TestStaleIsAReportedGapWithDailyRechecksAndNoDuplicateRefresh(t *testing.T) {
+func TestLegacyStaleDoesNotDelayHourlyRefreshOrRepair(t *testing.T) {
 	hour := time.Date(2026, 12, 16, 5, 0, 0, 0, time.UTC)
 	now := hour.Add(time.Minute)
 	a := testAsset()
-	w := Window{Asset: a, From: hour, To: hour, RequiredAt: []time.Time{hour}}
+	prior := hour.Add(-time.Hour)
+	w := Window{Asset: a, From: prior, To: hour, RequiredAt: []time.Time{prior, hour}}
 	for _, all := range []bool{true, false} {
-		store := &hourlyPriorityStore{hour: hour, memoryStore: memoryStore{targets: []Window{w}, data: Dataset{Series: map[string]Series{}}}}
-		opts := SyncOptions{Now: now, AllWindows: all, Workers: 1}
-		calls := 0
+		var series Series
+		for _, at := range w.RequiredAt {
+			series.Coverage = append(series.Coverage, Coverage{From: at, To: at, State: "missing", Reason: StalePMAsOf, FetchedAt: now})
+		}
+		store := &hourlyPriorityStore{hour: hour, memoryStore: memoryStore{targets: []Window{w}, data: Dataset{Series: map[string]Series{a.Key(): series}}}}
+		var refresh, repair int
 		source := sourceFunc(func(_ context.Context, job Window) (Result, error) {
-			calls++
-			if job.RefreshAt == nil || !job.RefreshAt.Equal(hour) {
-				return Result{}, errors.New("expected one official refresh")
+			at := job.From
+			c := Coverage{From: at, To: at, State: "complete", FetchedAt: now}
+			if job.RefreshAt != nil && at.Equal(hour) {
+				refresh++
+				c.Reason = "hourly_refresh"
+			} else if job.RefreshAt == nil && at.Equal(prior) {
+				repair++
+			} else {
+				return Result{}, errors.New("unexpected job")
 			}
-			return Result{Window: job, Series: Series{Coverage: []Coverage{{From: hour, To: hour, State: "missing", Reason: StalePMAsOf, FetchedAt: now}}}}, nil
+			return Result{Window: job, Series: Series{Points: []Point{{At: at, Price: "0.89"}}, Coverage: []Coverage{c}}}, nil
 		})
-		run := func(want int) {
-			t.Helper()
-			calls = 0
-			report, err := Run(context.Background(), store, source, opts)
-			if err != nil || report.Planned != want || report.Saved != want || report.Missing != want || report.StalePriceWindows != want || report.Failed != 0 || calls != want {
-				t.Fatal(all, report, err, calls)
-			}
-		}
-		run(1)
-		run(0)
-		opts.RecheckStale = true
-		run(1)
-		if _, ok := PriceAt(store.data.Series[a.Key()], hour); ok {
-			t.Fatal("stale point became available")
-		}
-		if jobs := Plan(store.targets, store.data, now.Add(24*time.Hour-time.Microsecond)); len(jobs) != 0 {
-			t.Fatal("early touch", jobs)
-		}
-		if jobs := Plan(store.targets, store.data, now.Add(24*time.Hour)); len(jobs) != 1 || jobs[0].RefreshAt != nil || !jobs[0].From.Equal(hour) {
-			t.Fatal("missing daily recheck", jobs)
-		}
-		target := w
-		target.To = hour.Add(time.Hour)
-		target.RequiredAt = []time.Time{hour, target.To}
-		jobs := Plan([]Window{target}, store.data, now.Add(time.Hour))
-		if len(jobs) != 1 || jobs[0].RefreshAt == nil || !jobs[0].RefreshAt.Equal(target.To) {
-			t.Fatal("stale suppressed the next hour", jobs)
+		report, err := Run(context.Background(), store, source, SyncOptions{Now: now, AllWindows: all, Workers: 1})
+		if err != nil || refresh != 1 || repair != 1 || report.Saved != 2 || report.Missing != 0 {
+			t.Fatal(all, report, err, refresh, repair)
 		}
 	}
 }
@@ -104,7 +90,7 @@ func TestStaleNeverMasksOtherFailures(t *testing.T) {
 				}
 				return Result{Window: job, Series: Series{Coverage: []Coverage{c}}}, nil
 			})
-			report, err := Run(context.Background(), db, source, SyncOptions{Now: now, AllWindows: true, Workers: 1, RecheckStale: true})
+			report, err := Run(context.Background(), db, source, SyncOptions{Now: now, AllWindows: true, Workers: 1})
 			if err == nil || goodCalls == 0 {
 				t.Fatal("reported success or skipped healthy asset", report, err)
 			}
