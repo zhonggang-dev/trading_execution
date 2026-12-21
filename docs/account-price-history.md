@@ -9,7 +9,7 @@
 - `account_price_history_windows`：不可更新/删除/截断的原始窗口证据。相同资产、窗口、规范化证据幂等；价格修订保留新证据。
 - `account_price_history_points`：按资产及有效时刻唯一的最新点投影。
 - `account_price_history_settlements`：按资产及真实结算生效时间的终价投影。
-- `account_price_history_coverage`：成功覆盖的连续窗口合并，普通失败和缺口保留最新状态。已核实的过期缺价按资产和采样时刻分别记录。
+- `account_price_history_coverage`：成功覆盖的连续窗口合并，普通失败和缺口保留最新状态。兼容旧版按资产和采样时刻记录的过期标记。
 
 `postgres.NewAccountPriceHistoryStore(db)` 实现 `accountpricehistory.Reader.Load(ctx, []Window)`。读取投影而不加载所有原始审计窗口；有效输入有点数、字节、覆盖行预算。版本指纹由有效输入内容生成，价格回到此前出现过的值仍能使缓存失效。
 
@@ -35,15 +35,15 @@ accountpricehistory coverage
 
 连接从 `TRADING_EXECUTION_DATABASE_URL` 读取，或用 `--database-env NAME` 指向已有受限环境变量；不把URL放命令行，不记录凭据。源URL默认官方地址，测试/专用部署可用 `ACCOUNT_HISTORY_PM_BASE_URL`、`ACCOUNT_HISTORY_GAMMA_BASE_URL`、`ACCOUNT_HISTORY_KALSHI_BASE_URL`。
 
-`plan` 与 `--dry-run` 只读目标和既有覆盖，不访问行情或保存事实。`incremental --all-windows` 先采集最新整点，再补历史缺口。一次运行内已确认的过期缺价不随同组其他资产的故障立即重试。
+`plan` 与 `--dry-run` 只读目标和既有覆盖，不访问行情或保存事实。`incremental --all-windows` 先采集最新整点，再补历史缺口。
 
-### Polymarket 过期缺价
+### Polymarket 历史估值
 
-仅当本次官方 `as_of` 查询完整返回一个原始价点（`resolution_seconds=0`），距所需时刻严格超过 24 小时，没有较新的相反证据，且已核实没有当时可用的官方结算时，才记 `state=missing`、`reason=pm_stale_as_of`。刚好 24 小时仍遵循原有可用条件。不得延长过期价、填零或标为整点采价成功。账本和 `coverage` 继续显示真实缺口。
+超过一小时的报价需要官方 `/v2/prices-history?token_id=…&as_of=…` 在目标时刻返回唯一、合法的原始价点（`resolution_seconds=0`）。核实结算状态后，已生效的结算优先。没有可用结算且无更新的相反证据时，保留报价原始时间，将 `valid_until` 延至本次核验时刻，报价年龄不再设 24 小时上限。该价格只用于持仓历史估值，不代表最近成交价，也不改变下单盘口检查。
 
-增量计划对同一资产的同一缺价时点在核实后 24 小时内跳过，满 24 小时重新查价。每个新整点独立采集。`backfill` 可提前复查。显式复查遇到来源异常或普通缺价时继续按失败处理。有效报价或结算出现后，按实际采样和结算生效时间更新投影。原始历史窗口仍只追加。
+每个新整点独立采集。没有原始报价时不得仅凭缓存推算、用未来价格回填或补零。空结果和冲突仍计缺价，来源异常或结算核验失败仍报错。旧版 `pm_stale_as_of` 标记不能当作价格，未覆盖的时点在下次增量同步时重新核验，无需等待 24 小时。只更新读投影，原始窗口证据保留。
 
-`missing` 统计已保存且仍有缺口的窗口。`stale_price_windows` 是其中所有缺口都已证实过期的窗口数，为零时可省略。普通缺价、混合缺价、来源或存储失败及账户不完整均返回非零。仅有已核实的过期缺价时命令可以正常结束，报告保留两个计数。预算不足时 `deferred` 另计，不能视作已同步完毕。
+`missing` 统计已保存且仍有缺口的窗口。`stale_price_windows` 保留旧报告兼容，新采价不再因报价年龄产生该计数。普通缺价、来源或存储失败及账户不完整均返回非零。预算不足时 `deferred` 另计，不能视作已同步完毕。
 
 `coverage` 在最近已完成UTC小时内检查持有段起止边界和整点，边界恰逢整点只计一次；取消或超时返回失败，不把未完成检查当作零缺口。
 

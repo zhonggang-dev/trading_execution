@@ -27,20 +27,9 @@ func (s *Source) refreshCompletedHour(ctx context.Context, w h.Window, seed h.Se
 	fresh := h.Series{Points: []h.Point{}, Settlements: verified, Coverage: []h.Coverage{}}
 	sampleWindow := w
 	sampleWindow.RequiredAt = []time.Time{at}
-	stale := false
 	if w.Asset.MarketSource == "POLYMARKET" {
 		triedSettlement := false
-		stale, err = s.pmSample(ctx, sampleWindow, at, &fresh, &triedSettlement)
-		// A cached point cannot satisfy a new refresh. A newer point does,
-		// however, contradict the claim that no newer price exists.
-		if stale {
-			for _, p := range seed.Points {
-				if p.At.After(fresh.Points[0].At) && !p.At.After(at) {
-					stale = false
-					break
-				}
-			}
-		}
+		err = s.pmSample(ctx, sampleWindow, at, &fresh, &triedSettlement, seed.Points)
 	} else {
 		err = s.kalshi(ctx, sampleWindow, &fresh)
 	}
@@ -55,9 +44,6 @@ func (s *Source) refreshCompletedHour(ctx context.Context, w h.Window, seed h.Se
 	state, reason := "complete", "hourly_refresh"
 	if _, ok := h.PriceAt(fresh, at); !ok {
 		state, reason = "missing", "missing_prices"
-		if stale {
-			reason = h.StalePMAsOf
-		}
 	}
 	fresh.Coverage = append(fresh.Coverage, h.Coverage{From: at, To: at, State: state, Reason: reason, FetchedAt: s.p.Now().UTC()})
 	return h.Result{Window: w, Series: fresh}, nil

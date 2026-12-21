@@ -96,7 +96,7 @@ func run(parent context.Context, args []string, out io.Writer) error {
 	}
 	report, e := h.Run(ctx, store, source, h.SyncOptions{
 		Now: time.Now().UTC(), MaxWindows: *maxWindows, AllWindows: *allWindows,
-		Workers: 2, RecheckStale: command == "backfill", DryRun: *dryRun || command == "plan",
+		Workers: 2, DryRun: *dryRun || command == "plan",
 	})
 	if err = json.NewEncoder(out).Encode(report); err != nil {
 		return err

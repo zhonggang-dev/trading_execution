@@ -224,14 +224,17 @@ func (s *Source) polymarket(ctx context.Context, w h.Window, series *h.Series) e
 		return err
 	}
 	h.SortSeries(series)
+	triedSettlement := false
 	for _, at := range []time.Time{w.From, w.To} {
 		if _, ok := h.PriceAt(*series, at); ok {
 			continue
 		}
-		if _, err := s.pmAsOf(ctx, w, at, series); err != nil {
+		if err := s.pmSample(ctx, w, at, series, &triedSettlement, nil); err != nil {
 			return err
 		}
-		h.SortSeries(series)
+	}
+	if triedSettlement {
+		return nil
 	}
 	for _, at := range marks(w) {
 		if _, ok := h.PriceAt(*series, at); !ok {
